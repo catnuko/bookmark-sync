@@ -5,19 +5,19 @@ import { resolve } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 
 /**
- * 本地开发凭据注入（**只在本地生效**）。
+ * 本地开发凭据注入（**仅开发模式生效**）。
  *
  * 真值放在仓库根的 `.dev-creds.json`（已 gitignore，见 .gitignore）：
  *   { "email": "...", "password": "...", "passphrase": "..." }
  *
- * 为什么走文件而不是环境变量：环境变量会进 shell 历史；而这个文件
- * 既不入 git，也能被 vite.config.js 读到。
- *
- * ★ CI 与正式发版拿不到这个值 —— 文件不在仓库里，CI 上不存在 → 空对象 →
- * `__DEV_CREDS__` 编译成空串，**商店包与 GitHub Release 产物不含任何凭据**。
- * 这也是为什么不把凭据写进 src/（src 会进 git、会被 CI 打包）。
+ * ★ 安全门控：只有 `vite`（`command === 'serve'`）或显式 `--mode development`
+ * 且非 CI 环境时才读取 `.dev-creds.json`。常规 `vite build` / `pnpm package`
+ * 默认 `mode === 'production'`，一律注入空对象 `{}`，杜绝在开发者本机打包分发时
+ * 把 `.dev-creds.json` 明文编译进 `extension/` 或 `dist/*.zip`。
  */
-function readDevCreds() {
+export function resolveDevCreds({ command = '', mode = '', env = process.env } = {}) {
+  const allowDevCreds = (command === 'serve' || mode === 'development') && !env.CI;
+  if (!allowDevCreds) return {};
   const f = resolve(import.meta.dirname, '.dev-creds.json');
   if (!existsSync(f)) return {};
   try {
@@ -35,12 +35,12 @@ function readDevCreds() {
 
 // 多入口构建：options（选项页，Vue 3）+ background（MV3 service worker）
 // 产物输出到 extension/，manifest.json 由 public/ 一并拷贝。
-export default defineConfig({
+export default defineConfig(({ command, mode }) => ({
   base: './',
   plugins: [vue(), tailwindcss()],
   define: {
     __BUILD_TIME__: JSON.stringify(new Date().toISOString()),
-    __DEV_CREDS__: JSON.stringify(readDevCreds()),
+    __DEV_CREDS__: JSON.stringify(resolveDevCreds({ command, mode })),
   },
   server: {
     sourcemap: true,
@@ -65,4 +65,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));
