@@ -548,7 +548,21 @@ async function clearNativeBookmarks(): Promise<void> {
   const chrome = nativeBookmarks();
   if (!chrome) return;
   dropBridgeCache();
+  // 同时收集静态本地根与 Chrome 2025-06 动态账号根（syncing=true），防止已登录
+  // Chrome 用户换绑/覆盖时漏删账号子树书签、随后被新空间重扫描误并入。
+  const rootMap = new Map<string, string>();
   for (const [rootId, uuid] of nativeRootPairs(IS_FIREFOX).slice(1)) {
+    rootMap.set(rootId, uuid);
+  }
+  try {
+    const tree = (await chrome.getTree()) ?? [];
+    for (const [rootId, uuid] of resolveRoots(tree, IS_FIREFOX).pairs.slice(1)) {
+      rootMap.set(rootId, uuid);
+    }
+  } catch {
+    /* getTree 失败时退回静态本地根兜底 */
+  }
+  for (const [rootId, uuid] of rootMap) {
     if (IS_FIREFOX && uuid === MOBILE_UUID) continue;
     let kids: ChromeTreeNode[] = [];
     try {
@@ -564,9 +578,10 @@ async function clearNativeBookmarks(): Promise<void> {
       }
     }
   }
-  // Chromium 的「书签菜单」容器挂在书签栏下，已随上面一并删掉 → 清掉记录。
+  // Chromium 的「书签菜单」容器与落地根回退文件夹均已随上面一并删掉 → 清掉记录。
   try {
     await api.storage.local.remove(MENU_FOLDER_KEY);
+    await removeAllScoped(FALLBACK_PREFIX);
   } catch {
     /* ignore */
   }
@@ -1238,12 +1253,27 @@ function bootCoordinatorForEvent(): SyncCoordinator | null | Promise<SyncCoordin
           return null; // 未登录：无可同步对象，事件跳过是正确行为
         }
         await migrateFromMultiSpaceOnce();
-        const { bound: active } = await getBoundSpace();
-        if (!active) return null; // 未登录/无空间：无可同步对象，事件跳过是正确行为
+        // 离线可用性关键修复：优先尝试云端核对绑定空间；若断网/请求失败，则回退读取
+        // 本地持久化的 boundSpaceId（校验归属当前登录用户），保证离线冷启动下用户的
+        // 删除/重命名/移动事件仍能进入 outbox，恢复联网后不丢墓碑、不复活已删书签。
+        let active: SpaceInfo | null = null;
+        try {
+          active = (await getBoundSpace()).bound;
+        } catch {
+          const { [BOUND_SPACE_KEY]: stored } = await api.storage.local.get(BOUND_SPACE_KEY);
+          const rec = parseBinding(stored, sess.user.id);
+          if (rec.mine && rec.spaceId) {
+            active = { id: rec.spaceId, name: '' };
+          }
+        }
+        if (!active) return null; // 未登录/无绑定空间：无可同步对象，事件跳过是正确行为
         const deviceId = await getDeviceId();
-        // 心跳先于口令检查（与 runSync 同序，见 touchDevice 注释）：设备只要在
-        // 轮询就该被记为活跃，哪怕用户还没设口令。
-        await touchDevice(active.id, deviceId);
+        // 心跳最佳努力（离线时不抛异常阻断本地事件入队）
+        try {
+          await touchDevice(active.id, deviceId);
+        } catch {
+          /* 离线心跳失败忽略 */
+        }
         const key = await keyManager.ensureKey();
         if (!key) return null; // 未设置口令：事件跳过，等用户设置后同步兜底
         if (gen !== _coordinatorGen) return null; // 密钥已变更，放弃本次 boot

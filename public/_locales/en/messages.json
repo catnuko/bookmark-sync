@@ -1168,5 +1168,14 @@
   },
   "gate_hintVerify": {
     "message": "Cloud bookmarks are encrypted. Enter the same sync passphrase as your other devices."
+  },
+  "key_decryptWarn": {
+    "message": "Cloud data could not be decrypted because the local key does not match. Re-enter your sync passphrase below."
+  },
+  "key_reenterLabel": {
+    "message": "Re-enter sync passphrase"
+  },
+  "key_reenterBtn": {
+    "message": "Verify & update"
   }
 }

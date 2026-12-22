@@ -30,6 +30,7 @@ import {
   type ItemLimitState,
 } from './sync.js';
 import { decryptMoveOp, bindGateNeeded, isPaidPlan, type ChromeTreeNode } from './sync/index.js';
+import { decryptJson } from './sync/opCrypto.js';
 import {
   exportKey,
   importKey,
@@ -354,19 +355,42 @@ export async function doSetKeyByPhrase(): Promise<void> {
     showToast('danger', t('phrase_tooShortTitle'), t('phrase_tooShortSub'));
     return;
   }
+  const hadKey = await hasKey();
+  const prevKey = hadKey ? await exportKey() : '';
+  const prevPhrase =
+    ((await api.storage.local.get('crdt.passphrase'))['crdt.passphrase'] as string | undefined) ??
+    '';
+
   const ok = await setKeyFromPassphrase(phrase);
-  if (ok) {
-    resetCoordinator();
-    api.runtime.sendMessage({ type: 'bsync-reset-coordinator' });
-    state.keyMsg = t('phrase_setByKeyMsg');
-    state.keyPhraseInput = '';
-    state.keyValue = await exportKey();
-    state.hasKeyNow = true;
-    showToast('success', t('phrase_setByKeyTitle'), t('phrase_setByKeySub'));
-  } else {
+  if (!ok) {
     state.keyMsg = t('phrase_setFail');
     showToast('danger', t('phrase_lenTitle'), t('phrase_notSet'));
+    return;
   }
+  if (state.session) {
+    const check = await verifyPassphrase();
+    if (check === 'wrong') {
+      if (prevKey) await importKey(prevKey);
+      else await clearLocalKey();
+      if (prevPhrase) await api.storage.local.set({ 'crdt.passphrase': prevPhrase });
+      else await api.storage.local.remove('crdt.passphrase');
+      state.keyMsg = t('gate_errWrong');
+      showToast('danger', t('gate_errWrong'), '');
+      return;
+    }
+  }
+  await api.storage.local.set({ 'crdt.passphrase': phrase });
+  await api.storage.local.remove('lastDecryptErrors');
+  state.passphraseStored = phrase;
+  state.lastDecryptErrors = null;
+  resetCoordinator();
+  Promise.resolve(api.runtime.sendMessage({ type: 'bsync-reset-coordinator' })).catch(() => {});
+  state.keyMsg = t('phrase_setByKeyMsg');
+  state.keyPhraseInput = '';
+  state.keyValue = await exportKey();
+  state.hasKeyNow = true;
+  showToast('success', t('phrase_setByKeyTitle'), t('phrase_setByKeySub'));
+  if (state.session) void syncNow();
 }
 
 // ---- 口令门禁：登录后必须先过这关才能进主界面 ----
@@ -404,12 +428,28 @@ async function verifyPassphrase(): Promise<'ok' | 'wrong' | 'unchecked'> {
       .limit(1)
       .maybeSingle();
     if (error) return 'unchecked';
-    if (!data?.op) return 'ok'; // 云端还没有 op（刚设过口令还没播种）：无数据可验
+    if (data?.op) {
+      const key = await ensureLocalKey();
+      if (!key) return 'unchecked';
+      // AAD 用这把 op 自己那行的 space_id（不是我们挑空间时的 id）：口令对但空间
+      // 对不上也会解不开，别把「拿错空间」误报成「口令错」。
+      await decryptMoveOp(data.op, key, data.space_id);
+      return 'ok';
+    }
+    // op_log 为空时可能是 GC 刚把全部 op 压缩进了 bsync_snapshots：必须继续验快照，
+    // 否则错口令会被当成「无数据可验」直接放行进主界面。
+    const { data: snap, error: snapErr } = await supabase
+      .from('bsync_snapshots')
+      .select('data, space_id')
+      .in('space_id', ids)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (snapErr) return 'unchecked';
+    if (!snap?.data) return 'ok'; // 云端既无 op 也无快照（全新账号尚未播种）
     const key = await ensureLocalKey();
     if (!key) return 'unchecked';
-    // AAD 用这把 op 自己那行的 space_id（不是我们挑空间时的 id）：口令对但空间
-    // 对不上也会解不开，别把「拿错空间」误报成「口令错」。
-    await decryptMoveOp(data.op, key, data.space_id);
+    await decryptJson(snap.data, key, snap.space_id);
     return 'ok';
   } catch {
     // 查询失败走上面的 error 分支，能到这里基本只有解密本身失败 = 口令不对
@@ -1212,12 +1252,31 @@ function clearSessionState(): void {
   state.bindGateVisible = false;
   state.canCreateSpace = false;
   state.bindSpaces = [];
+  state.phraseGateVisible = false;
+  state.hasKeyNow = false;
+  state.keyValue = '';
+  state.passphraseStored = '';
+  state.keyPhraseInput = '';
+  state.keyMsg = '';
+  state.lastDecryptErrors = null;
   state.drawer = '';
   state.armed = '';
 }
 
+async function clearLocalSecrets(): Promise<void> {
+  try {
+    await clearLocalKey();
+    await api.storage.local.remove(['crdt.passphrase', 'lastDecryptErrors']);
+    resetCoordinator();
+    Promise.resolve(api.runtime.sendMessage({ type: 'bsync-reset-coordinator' })).catch(() => {});
+  } catch {
+    /* storage 不可用时忽略 */
+  }
+}
+
 export async function logout(): Promise<void> {
   await supabase.auth.signOut();
+  await clearLocalSecrets();
   clearSessionState();
   state.status = t('toast_loggedOut');
   // 首屏缓存跟着会话走：不清的话，换账号登录会把上个账号的空间名/设备名先画出来。
@@ -1237,6 +1296,7 @@ export async function deleteAccount(): Promise<void> {
   }
   // 账户已在服务端删除：signOut 只是清本地会话（远端 /logout 会 401，忽略即可）。
   await supabase.auth.signOut().catch(() => {});
+  await clearLocalSecrets();
   clearSessionState();
   state.status = t('delacct_doneTitle');
   await clearUiCache();
