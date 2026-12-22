@@ -533,9 +533,9 @@ export async function refreshSpacesDevices(): Promise<boolean> {
     state.spaces = sp;
     state.activeSpace = bound;
     state.boundStale = !!stale;
-    // 把已经拿到的绑定 id 直接传下去。不传的话 listDevices 会自己再查一遍
-    // bsync_spaces——首屏关键路径上白白多一次往返（见 lib/uiCache.ts 的说明）。
-    state.devices = await listDevices(bound?.id ?? null);
+    // 一次查询拉回当前用户全部空间的设备（RLS 自动限定本人空间，无额外往返），
+    // 使各空间的设备计数（deviceCountForSpace）与设备所属空间名（deviceSpaceName）均准确。
+    state.devices = sp.length ? await listDevices() : [];
     state.myDeviceId = await getDeviceId();
     syncBindGate();
     void persistUiCache();
@@ -1561,9 +1561,15 @@ export const quotaFoot = computed(() => {
   return spaceName ? t('quota_footSpace', spaceName, remain) : remain;
 });
 
-export const quotaBtn = computed(() => {
-  const p = state.profile?.plan;
+export const quotaBtn = computed((): 'upgrade' | 'manage' | 'none' => {
+  const prof = state.profile;
+  const p = prof?.plan;
   if (!p || p === 'free') return 'upgrade';
+  // 0058 返回 has_subscription：手工授予（微信转账等）或 lifetime 无 Creem 客户门户记录，
+  // 点「管理」会撞 404 no_subscription；手工 Plus 仍可升级 Pro，手工 Pro / Lifetime 隐藏按钮。
+  if (prof?.has_subscription === false) {
+    return p === 'plus' || p === 'premium' ? 'upgrade' : 'none';
+  }
   return 'manage';
 });
 

@@ -167,6 +167,9 @@ export interface ProfileInfo {
   used_bytes?: number;
   quota_bytes?: number;
   purchased_at?: string;
+  plan_source?: 'auto' | 'manual';
+  plan_expires_at?: string | null;
+  has_subscription?: boolean;
 }
 
 /** 空间/设备控制面的统一返回（reason 供 store.reasonText 本地化）。 */
@@ -628,19 +631,24 @@ function pendingCount(coordinator: SyncCoordinator | null | undefined): number {
  * 上的 refreshSpacesDevices 已经拿到 bound，再查一遍就是白白多一次往返。
  */
 export async function listDevices(spaceId?: string | null): Promise<DeviceInfo[]> {
-  const sid = spaceId !== undefined ? spaceId : (await getBoundSpace()).bound?.id;
-  if (!sid) return [];
-  const { data, error } = await supabase
-    .from('bsync_devices')
-    .select('*')
-    .eq('space_id', sid)
-    .order('last_seen_at', { ascending: false });
+  // spaceId 显式传 null = 无空间，返回空集；
+  // spaceId 省略（undefined）= 拉取当前用户全部空间下的设备（RLS devices_owner 已按 owner_id 隔离），
+  // 这样 SpacesList 的每空间设备计数与 DevicesList 的所属空间名都能一次查询完整展示；
+  // spaceId 传具体字符串 = 仅过滤该空间。
+  if (spaceId === null) return [];
+  let query = supabase.from('bsync_devices').select('*');
+  if (typeof spaceId === 'string') {
+    if (!spaceId) return [];
+    query = query.eq('space_id', spaceId);
+  }
+  const { data, error } = await query.order('last_seen_at', { ascending: false });
   if (error) throw rpcError(error);
-  // 归一化到 App.vue 期望的字段名（v2 表是 id / last_seen_at）。
+  // 归一化到 UI 期望的字段名（v2 表是 id / space_id / last_seen_at）。
   return ((data ?? []) as Array<Record<string, unknown>>).map((d) => ({
     ...d,
     device_id: d.id,
     last_sync_at: d.last_seen_at,
+    last_space_id: (d.space_id as string | undefined) ?? (d.last_space_id as string | undefined),
   })) as DeviceInfo[];
 }
 

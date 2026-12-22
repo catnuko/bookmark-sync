@@ -24,7 +24,12 @@
       >
         {{ t('common_upgrade') }}
       </Button>
-      <Button v-else variant="ghost" size="sm" @click="manageSubscription">
+      <Button
+        v-else-if="quotaBtn === 'manage'"
+        variant="ghost"
+        size="sm"
+        @click="manageSubscription"
+      >
         {{ t('common_manage') }}
       </Button>
     </div>

@@ -24,22 +24,24 @@ export default function PricingCard({
   const raw = tm(`pricing.plans.${plan}.features`);
   const features: string[] = Array.isArray(raw) ? (raw as string[]) : [];
 
-  // 付费档 CTA：
-  //   未登录 => 弹登录；当前档位订阅有效 => 打开 Creem 门户管理/取消；否则发起订阅。
   const [busy, setBusy] = useState(false);
   const [showLogin, setShowLogin] = useState(false);
   const [error, setError] = useState('');
 
   const isPaid = plan !== 'free';
   const isCurrentPlan = hasActiveSubscription() && account.subscription?.plan === plan;
-
-  // 账户状态拉取失败（RLS/网络）时 account.plan 是 null 而非 'free'。
-  // 此时**不能**显示「订阅 Pro」——付费用户会以为没买过、再付一次钱。
-  // 改成禁用 + 提示，让用户刷新重试。
   const statusUnknown = !!account.user && !!account.error;
+  // 手工开通（微信转账等无 Creem 订阅行）或终身档（lifetime）：禁用重复购买并显示「当前已开通」
+  const isManualIncluded =
+    !isCurrentPlan &&
+    !!account.user &&
+    !statusUnknown &&
+    (account.plan === 'lifetime' ||
+      account.plan === plan ||
+      (plan === 'plus' && account.plan === 'pro' && !hasActiveSubscription()));
 
   async function onPaidCta() {
-    if (busy || statusUnknown) return;
+    if (busy || statusUnknown || isManualIncluded) return;
     setError('');
     if (!account.user) {
       setShowLogin(true);
@@ -91,7 +93,7 @@ export default function PricingCard({
         <>
           <button
             className={`btn ${styles.planCta} ${highlighted ? 'btn-primary' : 'btn-outline'}`}
-            disabled={busy || statusUnknown}
+            disabled={busy || statusUnknown || isManualIncluded}
             onClick={onPaidCta}
           >
             {busy
@@ -100,7 +102,9 @@ export default function PricingCard({
                 ? t('account.statusUnknownShort')
                 : isCurrentPlan
                   ? t('account.manageSub')
-                  : t(`pricing.plans.${plan}.cta`)}
+                  : isManualIncluded
+                    ? t('account.currentPlanActive')
+                    : t(`pricing.plans.${plan}.cta`)}
           </button>
           {statusUnknown ? (
             <p className={styles.planCtaError}>{t('account.statusFailed')}</p>
