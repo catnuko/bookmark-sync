@@ -6,9 +6,11 @@ import { ancestor, get_parent } from './tree.js';
  * Pure functions implementing the Move-CRDT core (§3.3-3.4, Fig.4 lines 22-46).
  *
  * Conventions:
- *  - The tree Map is treated as immutable here: each function that changes
- *    it returns a NEW Map. This keeps undo/redo simple and avoids sharing
- *    mutable state across recursive apply_op calls.
+ *  - The tree Map is treated as immutable across exported calls: each function
+ *    returns a NEW Map without mutating the caller's `state.tree` or `state.log`.
+ *  - Inside `apply_op`, out-of-order undo/apply/redo mutates a single freshly
+ *    cloned working Map iteratively instead of recursing + cloning per step,
+ *    keeping stack usage O(1) and memory O(N) even on 10k+ bookmark trees.
  *  - log is ordered by timestamp DESCENDING (head = newest).
  */
 
@@ -18,18 +20,42 @@ export interface DoOpResult {
   tree: CrdtState['tree'];
 }
 
+/** Mutate `workTree` in place for a single MoveOp and return its LogMove. */
+function applyInPlace(
+  op: MoveOp,
+  workTree: Map<string, { parent: string; meta: Metadata }>,
+): LogMove {
+  const oldParent = get_parent(workTree, op.c);
+  const wouldCycle = ancestor(workTree, op.c, op.p) || op.c === op.p;
+  if (!wouldCycle) {
+    workTree.delete(op.c);
+    workTree.set(op.c, { parent: op.p, meta: op.m });
+  }
+  return {
+    t: op.t,
+    oldParent,
+    newParent: op.p,
+    m: op.m,
+    c: op.c,
+  };
+}
+
+/** Mutate `workTree` in place to revert a previously applied LogMove. */
+function undoInPlace(
+  logMove: LogMove,
+  workTree: Map<string, { parent: string; meta: Metadata }>,
+): void {
+  workTree.delete(logMove.c);
+  if (logMove.oldParent !== null) {
+    workTree.set(logMove.c, {
+      parent: logMove.oldParent.p,
+      meta: logMove.oldParent.m,
+    });
+  }
+}
+
 /**
  * do_op (Fig.4 lines 26-29): actually apply one Move to a tree projection.
- *
- *   do_op (Move t neup m c, tree) =
- *     (LogMove t (get_parent tree c) neup m c,
- *      if ancestor tree c neup ∨ c = neup then tree
- *      else {(p',m',c') ∈ tree. c' ≠ c} ∪ {(neup, m, c)})
- *
- * Note: even when the operation is REJECTED (would create a cycle, or
- * c === neup), we still return a LogMove recording oldParent. The tree
- * is unchanged. Rejected ops must still appear in the log so that
- * undo/redo bookkeeping stays consistent across replicas.
  */
 export function do_op(op: MoveOp, tree: CrdtState['tree']): DoOpResult {
   const oldParent = get_parent(tree, op.c);
@@ -49,9 +75,6 @@ export function do_op(op: MoveOp, tree: CrdtState['tree']): DoOpResult {
     return { logMove, tree };
   }
 
-  // Remove all edges whose child is c, then add the new edge.
-  // Because the tree Map is keyed by child, there is at most one such edge,
-  // but we write it set-style to match the Isabelle definition.
   const newTree = new Map(tree);
   newTree.delete(op.c);
   newTree.set(op.c, { parent: op.p, meta: op.m });
@@ -68,35 +91,15 @@ export function do_op(op: MoveOp, tree: CrdtState['tree']): DoOpResult {
 
 /**
  * undo_op (Fig.4 lines 31-33): revert a previously applied LogMove.
- *
- *   undo_op (LogMove t None neup m c, tree)
- *     = {(p',m',c') ∈ tree. c' ≠ c}
- *   undo_op (LogMove t (Some oldm) neup m c, tree)
- *     = {(p',m',c') ∈ tree. c' ≠ c} ∪ {oldm, c}
- *
- * i.e. drop c's current edge and, if c existed before this op, restore
- * its old (parent, meta). If oldParent === null (this op created c),
- * dropping the edge removes c entirely.
  */
 export function undo_op(logMove: LogMove, tree: CrdtState['tree']): CrdtState['tree'] {
   const newTree = new Map(tree);
-  newTree.delete(logMove.c);
-  if (logMove.oldParent !== null) {
-    newTree.set(logMove.c, {
-      parent: logMove.oldParent.p,
-      meta: logMove.oldParent.m,
-    });
-  }
+  undoInPlace(logMove, newTree);
   return newTree;
 }
 
 /**
  * redo_op (Fig.4 lines 35-36): re-apply a LogMove after an undo.
- *
- * Reconstruct the original MoveOp(t, newParent, m, c), run do_op, and
- * prepend the freshly produced LogMove to the log. The new LogMove may
- * record a DIFFERENT oldParent than the original (because intervening
- * ops have changed the tree); that is correct and intended — see §3.4.
  */
 export function redo_op(logMove: LogMove, state: CrdtState): CrdtState {
   const op: MoveOp = {
@@ -110,41 +113,54 @@ export function redo_op(logMove: LogMove, state: CrdtState): CrdtState {
 }
 
 /**
- * apply_op (Fig.4 lines 38-46): the core entry point, handles out-of-order
- * arrival by reducing to "as if applied in increasing timestamp order".
+ * apply_op (Fig.4 lines 38-46): handles out-of-order arrival iteratively.
  *
- *   apply_op op1 ([], tree1) = let (op2, tree2) = do_op op1 tree1 in (op2 #[], tree2)
- *   | apply_op op1 (Logop # ops, tree1) =
- *       if move_time op1 < log_time Logop
- *       then redo_op Logop (apply_op op1 (ops, undo_op (Logop, tree1)))
- *       else let (op2, tree2) = do_op op1 tree1 in (op2 # (Logop # ops), tree2)
- *
- * §3.4, p.6: "the state of the tree is as if all operations had been applied
- * using do_op in increasing timestamp order, regardless of the order in
- * which they were actually applied."
+ * Fast path (op >= head): single `do_op` + prepend.
+ * Out-of-order path (op < head): binary-search insertion slot `k`, clone
+ * `state.tree` ONCE, undo `log[0..k-1]` in place, apply `op` in place, and
+ * redo `log[k-1..0]` in place into a single pre-sized log array.
+ * Avoids recursive call-stack overflow and O(K * N) heap churn (2GB V8 OOM).
  */
 export function apply_op(op: MoveOp, state: CrdtState): CrdtState {
-  if (state.log.length === 0) {
+  const len = state.log.length;
+  if (len === 0) {
     const { logMove, tree } = do_op(op, state.tree);
     return { log: [logMove], tree };
   }
 
   const head = state.log[0];
-  if (cmpTimestamp(op.t, head.t) < 0) {
-    // op is OLDER than the newest log entry: undo the head, recursively
-    // apply op to the remaining (older) log, then redo the head.
-    const undoneTree = undo_op(head, state.tree);
-    const intermediate: CrdtState = apply_op(op, {
-      log: state.log.slice(1),
-      tree: undoneTree,
-    });
-    return redo_op(head, intermediate);
+  if (cmpTimestamp(op.t, head.t) >= 0) {
+    const { logMove, tree } = do_op(op, state.tree);
+    return { log: [logMove, ...state.log], tree };
   }
 
-  // op is newer than (or equal to — but timestamps are unique) the head:
-  // apply directly and prepend.
-  const { logMove, tree } = do_op(op, state.tree);
-  return { log: [logMove, ...state.log], tree };
+  // Binary search smallest k in [1..len] such that k === len || op.t >= log[k].t
+  let lo = 1;
+  let hi = len;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (cmpTimestamp(op.t, state.log[mid].t) < 0) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  const k = lo;
+
+  const workTree = new Map(state.tree);
+  for (let i = 0; i < k; i++) {
+    undoInPlace(state.log[i], workTree);
+  }
+
+  const opMove = applyInPlace(op, workTree);
+  const redone: LogMove[] = [];
+  for (let i = k - 1; i >= 0; i--) {
+    const lm = state.log[i];
+    redone.push(applyInPlace({ t: lm.t, p: lm.newParent, m: lm.m, c: lm.c }, workTree));
+  }
+  redone.reverse();
+
+  return { log: [...redone, opMove, ...state.log.slice(k)], tree: workTree };
 }
 
 /** Build an empty CRDT state. */

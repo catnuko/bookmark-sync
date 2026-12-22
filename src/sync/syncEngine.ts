@@ -331,6 +331,8 @@ export class SyncCoordinator {
         // 从后往前删，索引才不会随删除位移。
         for (let k = takenIdx.length - 1; k >= 0; k--) this.pendingPush.splice(takenIdx[k], 1);
         const seqs = chunk.map((op) => op.t.counter);
+        const seqSet = new Set(seqs);
+        this.restoredOps = this.restoredOps.filter((o) => !seqSet.has(o.t.counter));
         this.clearPendingJournal(chunk);
         await this.onChunkPushed?.(this.spaceId, seqs);
       }
@@ -371,7 +373,7 @@ export class SyncCoordinator {
       for (const row of page.rows) {
         try {
           const op = await decryptMoveOp(row.op, this.key, this.spaceId);
-          this.replica.receiveOp(op);
+          this.replica.receivePulledOp(op);
           applied++;
         } catch (e) {
           // Wrong key / tamper: skip the row, never stall the pipeline.
@@ -432,14 +434,18 @@ export class SyncCoordinator {
         const data = await decryptJson<SnapshotData>(snap.data!, this.key, this.spaceId);
         this.replica.applySnapshot(data);
         this.afterId = snap.after_op_id!;
-        // 快照重建整体替换了状态：outbox 恢复的本地 op 不在任何服务端快照里
-        // （从未推送成功），必须经 receiveLocalOp（豁免水位守卫）重放回来，
-        // 否则节点从 replica 消失 → mapped-but-unreachable → 本地误删。
-        for (const op of this.restoredOps) this.replica.receiveLocalOp(op);
+        // 快照重建整体替换了状态：未确认推送的本地 op（含冷启动恢复的 restoredOps
+        // 与热态 SW 刚入队的 pendingPush）均不在服务端快照里，必须按 seq 升序去重后
+        // 经 receiveLocalOp 重放回来，否则热态未推改动被抹除后会被 reverseApply 误删。
+        const unpushedBySeq = new Map<number, MoveOp>();
+        for (const op of this.restoredOps) unpushedBySeq.set(op.t.counter, op);
+        for (const op of this.pendingPush) unpushedBySeq.set(op.t.counter, op);
+        const unpushed = [...unpushedBySeq.values()].sort((a, b) => a.t.counter - b.t.counter);
+        for (const op of unpushed) this.replica.receiveLocalOp(op);
         // 快照重建成功 → ≤ 水位基线段完整（尾段由 pullFrom 续判）
         this.replicaIncomplete = false;
         return this.pullFrom(this.afterId);
-      } catch (e) {
+      } catch {
         // Snapshot undecryptable (wrong key / tamper): fall back below,
         // but record the failure so the caller can surface it to the user.
         const fallback = await (force ? this.pullFrom(0) : this.pull());
