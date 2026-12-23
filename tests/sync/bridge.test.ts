@@ -134,6 +134,22 @@ describe('captureLocalEvents wiring', () => {
     expect(await coordinator.flushPush()).toBe(4);
   });
 
+  it('handles a title-only change with an empty URL without changing node kind (#84)', async () => {
+    const bridge = new IdBridge();
+    captureLocalEvents(chrome.api, coordinator, bridge);
+    chrome.emit('created', 'b1', { id: 'b1', parentId: '1', title: 'bookmark', url: 'https://x' });
+    chrome.emit('created', 'f1', { id: 'f1', parentId: '1', title: 'folder', url: '' });
+    await new Promise((r) => setTimeout(r, 10));
+    chrome.emit('changed', 'b1', { title: 'renamed bookmark', url: '' });
+    chrome.emit('changed', 'f1', { title: 'renamed folder', url: '' });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(coordinator.replica.getNodeMeta(bridge.toUuid('b1')!)).toMatchObject({
+      title: 'renamed bookmark',
+      url: 'https://x',
+    });
+    expect(coordinator.replica.getNodeMeta(bridge.toUuid('f1')!)?.url).toBeUndefined();
+  });
+
   it('skips events while coordinator is not ready (lazy getter) and resumes after', async () => {
     const bridge = new IdBridge();
     let ready = false;
@@ -275,6 +291,18 @@ describe('captureLocalEvents wiring', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(coordinator.replica.getParent(bUuid)).toBe(TRASH_NODE_ID);
     expect(await coordinator.flushPush()).toBe(1);
+  });
+
+  it('IdBridge keeps both directions consistent when the same browser ID is rebound (#84)', () => {
+    const bridge = new IdBridge();
+    bridge.map('reused-id', 'old-uuid');
+    bridge.map('reused-id', 'new-uuid');
+    expect(bridge.toUuid('reused-id')).toBe('new-uuid');
+    expect(bridge.toChromeId('old-uuid')).toBeNull();
+    expect(bridge.toChromeId('new-uuid')).toBe('reused-id');
+    bridge.map('another-id', 'new-uuid');
+    expect(bridge.toUuid('reused-id')).toBeNull();
+    expect(bridge.toChromeId('new-uuid')).toBe('another-id');
   });
 
   it('IdBridge.load skips cross-environment fixed roots but keeps dynamic menu container', async () => {

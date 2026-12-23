@@ -46,6 +46,11 @@ import {
 import type { SyncCoordinator } from './syncEngine.js';
 import { contentKey } from './contentFingerprint.js';
 
+/** 空 URL（包括部分浏览器返回的空字符串）不是书签地址。 */
+function bookmarkUrl(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 /** Minimal chrome.bookmarks surface we depend on (ease of testing). */
 export interface ChromeBookmarksAPI {
   getTree(): Promise<ChromeTreeNode[]>;
@@ -385,8 +390,14 @@ export class IdBridge {
     if (this.protectedIds.has(chromeId)) return;
     const prevCid = this.backward.get(uuid);
     if (prevCid && prevCid !== chromeId) {
-      if (!this.protectedIds.has(prevCid)) this.forward.delete(prevCid);
-      else return; // 该 uuid 已由落地根占用，不能再被普通节点映射
+      if (this.protectedIds.has(prevCid)) return; // 该 uuid 已由落地根占用
+      if (this.forward.get(prevCid) === uuid) this.forward.delete(prevCid);
+    }
+    // chromeId 被重新绑定时也要回收旧 uuid 的反向映射，否则两个 uuid 会指向
+    // 同一个本机节点，reverseApply 可能把另一个书签的 URL 写到文件夹（#84）。
+    const prevUuid = this.forward.get(chromeId);
+    if (prevUuid && prevUuid !== uuid && this.backward.get(prevUuid) === chromeId) {
+      this.backward.delete(prevUuid);
     }
     this.forward.set(chromeId, uuid);
     this.backward.set(uuid, chromeId);
@@ -681,7 +692,8 @@ export function captureLocalEvents(
     if (c.isReplicaIncomplete) return;
     const uuid = globalThis.crypto.randomUUID();
     b.map(id, uuid);
-    const meta: Metadata = { title: node.title, ...(node.url ? { url: node.url } : {}) };
+    const url = bookmarkUrl(node.url);
+    const meta: Metadata = { title: node.title, ...(url !== undefined ? { url } : {}) };
     // 按 Chrome 实际 index 生成 fractional position（顺序层接线：同一父下
     // 兄弟按 position 字典序收敛，修复「同步后按 uuid 重排」问题）
     const pos = computePosition(c, parentUuid, node.index ?? 0, null);
@@ -705,10 +717,12 @@ export function captureLocalEvents(
     const parent = c.replica.getParent(uuid);
     if (!parent) return;
     const current = c.replica.getNodeMeta(uuid) ?? {};
-    // Firefox 仅改标题时 changeInfo 不含 url（change.url === undefined）：必须保留
-    // 原有 current.url，否则书签会被抹掉 url 退化成空文件夹。
+    // Firefox 仅改标题时不含 url；其他浏览器也可能返回空字符串。
+    // 两者都不是有效的 URL 修改，不能把书签变成文件夹或给文件夹写空 URL（#84）。
     const nextMeta: Metadata = { ...current, title: change.title };
-    if (change.url !== undefined) nextMeta.url = change.url;
+    const url = bookmarkUrl(change.url) ?? bookmarkUrl(current.url);
+    if (url !== undefined) nextMeta.url = url;
+    else delete nextMeta.url;
     c.moveNode(uuid, parent, nextMeta);
     onLocalOp?.();
   };
@@ -1250,9 +1264,10 @@ async function ensureReachableNodes(
 
       const existingChromeId = bridge.toChromeId(childUuid);
       const title = (meta.title as string) ?? '';
-      const url = meta.url as string | undefined;
+      // 内容指纹以非空 URL 区分书签/文件夹，投影时必须使用同一个判据。
+      const url = bookmarkUrl(meta.url);
 
-      const createInChrome = async (): Promise<void> => {
+      const createInChrome = async (replaceMapping = false): Promise<void> => {
         // index 必须在 0..当前子节点数 之间，否则 chrome 报 "Index out of bounds"。
         const siblings = siblingsOf(parentChromeId);
         const createIndex = Math.max(
@@ -1285,6 +1300,9 @@ async function ensureReachableNodes(
           depth: (chromeNodes.get(parentChromeId)?.depth ?? 0) + 1,
         });
         chromeIds.add(created.id);
+        // 创建失败时保留旧映射，避免下轮误把旧节点当成新增；成功后只解绑
+        // 这个 uuid，不能移除同一 chromeId 上可能已经有效的新映射。
+        if (replaceMapping) bridge.removeByUuid(childUuid);
         bridge.map(created.id, childUuid);
       };
 
@@ -1296,8 +1314,18 @@ async function ensureReachableNodes(
         // 或已被搬到本空间落地区之外（跨空间拖拽），但映射仍在：按“未创建”
         // 重新创建，而不是 move 一个不属于本空间的 id。
         if (!chromeIds.has(existingChromeId) || !underLanding(existingChromeId)) {
-          bridge.removeByChromeId(existingChromeId);
-          await createInChrome();
+          await createInChrome(true);
+          continue;
+        }
+        // Chrome 不允许 book ↔ folder 原地转换（#84）。ID 可能被浏览器复用，
+        // 历史空 URL 元数据也可能造成类型错配。不能改动旧节点（尤其是有子节点的
+        // 文件夹），仅撤销错误映射并创建正确类型；原节点留给下一轮本机捕获。
+        const existing = chromeNodes.get(existingChromeId);
+        if (
+          bridge.toUuid(existingChromeId) !== childUuid ||
+          (bookmarkUrl(existing?.url) !== undefined) !== (url !== undefined)
+        ) {
+          await createInChrome(true);
           continue;
         }
         // Align parent/index and metadata. The node may exist in Chrome but
@@ -1332,11 +1360,11 @@ async function ensureReachableNodes(
           }
         }
         const after = siblingsOf(parentChromeId).find((n) => n.id === existingChromeId);
-        if (after && (after.title !== title || after.url !== url)) {
-          await chrome.update(existingChromeId, {
-            title,
-            ...(url !== undefined ? { url } : {}),
-          });
+        if (after) {
+          const changes: { title?: string; url?: string } = {};
+          if (after.title !== title) changes.title = title;
+          if (url !== undefined && bookmarkUrl(after.url) !== url) changes.url = url;
+          if (Object.keys(changes).length > 0) await chrome.update(existingChromeId, changes);
         }
       }
     }
@@ -1547,7 +1575,8 @@ export async function captureLocalTree(
 
     const uuid = globalThis.crypto.randomUUID();
     bridge.map(node.id, uuid);
-    const meta: Metadata = { title: node.title, ...(node.url ? { url: node.url } : {}) };
+    const url = bookmarkUrl(node.url);
+    const meta: Metadata = { title: node.title, ...(url !== undefined ? { url } : {}) };
     // 按 Chrome 实际 index 生成 fractional position（与 onCreated 一致：
     // 捕获也保留用户已有的顺序）
     const pos = computePosition(coordinator, parentUuid, node.index ?? 0, null);
