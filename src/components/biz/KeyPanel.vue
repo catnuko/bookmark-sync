@@ -1,14 +1,18 @@
 <template>
-  <Alert variant="info">
+  <Alert v-if="state.lastDecryptErrors?.errors?.length" variant="warning">
+    <ShieldCheck :stroke-width="1.75" />
+    <span>{{ t('key_decryptWarn') }}</span>
+  </Alert>
+  <Alert v-else variant="info">
     <ShieldCheck :stroke-width="1.75" />
     <span>{{ t('key_e2eBanner') }}</span>
   </Alert>
 
-  <div class="flex flex-col">
+  <div v-if="state.passphraseStored" class="flex flex-col">
     <div class="mb-1.5 text-caption font-semibold text-(--text-secondary-c)">
       {{ t('key_label') }}
     </div>
-    <div v-if="state.passphraseStored" class="flex items-stretch gap-2">
+    <div class="flex items-stretch gap-2">
       <Input
         :model-value="revealed ? state.passphraseStored : masked"
         readonly
@@ -42,12 +46,42 @@
       {{ t('key_foot') }}
     </p>
   </div>
+
+  <div class="mt-3 flex flex-col" data-test="key-rephrase">
+    <div class="mb-1.5 text-caption font-semibold text-(--text-secondary-c)">
+      {{ t('key_reenterLabel') }}
+    </div>
+    <div class="flex items-stretch gap-2">
+      <Input
+        v-model="state.keyPhraseInput"
+        type="password"
+        :placeholder="t('gate_phVerify')"
+        :aria-label="t('key_reenterLabel')"
+        class="min-w-0 flex-1"
+        @keyup.enter="doSetKeyByPhrase"
+      />
+      <Button
+        variant="secondary"
+        size="sm"
+        :disabled="!state.keyPhraseInput || state.keyPhraseInput.length < 8"
+        @click="doSetKeyByPhrase"
+      >
+        {{ t('key_reenterBtn') }}
+      </Button>
+    </div>
+    <p
+      v-if="state.keyMsg"
+      class="mt-1.5 text-caption leading-(--text-caption--line-height) text-(--text-secondary-c)"
+    >
+      {{ state.keyMsg }}
+    </p>
+  </div>
 </template>
 
 <script setup>
 import { onMounted, ref, computed } from 'vue';
 import { Copy, Eye, EyeOff, ShieldCheck } from '@lucide/vue';
-import { state, loadKeyPanel, copyPhrase } from '../../store.js';
+import { state, loadKeyPanel, copyPhrase, doSetKeyByPhrase } from '../../store.js';
 import { t } from '../../lib/i18n.js';
 import Alert from '../ui/alert/Alert.vue';
 import Button from '../ui/button/Button.vue';

@@ -46,6 +46,11 @@ import {
 import type { SyncCoordinator } from './syncEngine.js';
 import { contentKey } from './contentFingerprint.js';
 
+/** 空 URL（包括部分浏览器返回的空字符串）不是书签地址。 */
+function bookmarkUrl(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
 /** Minimal chrome.bookmarks surface we depend on (ease of testing). */
 export interface ChromeBookmarksAPI {
   getTree(): Promise<ChromeTreeNode[]>;
@@ -55,6 +60,7 @@ export interface ChromeBookmarksAPI {
     parentId: string;
     title?: string;
     url?: string;
+    type?: string;
     index?: number;
   }): Promise<ChromeTreeNode>;
   move(id: string, moveProps: { parentId: string; index?: number }): Promise<ChromeTreeNode>;
@@ -80,6 +86,8 @@ export interface ChromeTreeNode {
   index?: number;
   title: string;
   url?: string;
+  /** Firefox bookmarks.BookmarkTreeNodeType ('bookmark' | 'folder' | 'separator'). */
+  type?: string;
   children?: ChromeTreeNode[];
   folderType?: string;
   /**
@@ -382,8 +390,14 @@ export class IdBridge {
     if (this.protectedIds.has(chromeId)) return;
     const prevCid = this.backward.get(uuid);
     if (prevCid && prevCid !== chromeId) {
-      if (!this.protectedIds.has(prevCid)) this.forward.delete(prevCid);
-      else return; // 该 uuid 已由落地根占用，不能再被普通节点映射
+      if (this.protectedIds.has(prevCid)) return; // 该 uuid 已由落地根占用
+      if (this.forward.get(prevCid) === uuid) this.forward.delete(prevCid);
+    }
+    // chromeId 被重新绑定时也要回收旧 uuid 的反向映射，否则两个 uuid 会指向
+    // 同一个本机节点，reverseApply 可能把另一个书签的 URL 写到文件夹（#84）。
+    const prevUuid = this.forward.get(chromeId);
+    if (prevUuid && prevUuid !== uuid && this.backward.get(prevUuid) === chromeId) {
+      this.backward.delete(prevUuid);
     }
     this.forward.set(chromeId, uuid);
     this.backward.set(uuid, chromeId);
@@ -502,7 +516,16 @@ export function computePosition(
   const positions = siblings.sort(cmpSibling).map((n) => n.meta.position ?? null);
   const idx = Math.max(0, Math.min(chromeIndex, positions.length));
   const prev = idx > 0 ? positions[idx - 1] : null;
-  const next = idx < positions.length ? positions[idx] : null;
+  let next = idx < positions.length ? positions[idx] : null;
+  if (prev !== null && next !== null && prev >= next) {
+    next = null;
+    for (let j = idx + 1; j < positions.length; j++) {
+      if (positions[j] !== null && positions[j]! > prev) {
+        next = positions[j];
+        break;
+      }
+    }
+  }
   if (prev === null && next === null) return positionBetween(null, null);
   return positionBetween(prev, next);
 }
@@ -553,7 +576,7 @@ export function captureLocalEvents(
   // reverseApply 运行期间（suppressed=true）到达的删除事件不能直接丢弃：
   // 同步会把删除前的 CRDT 状态写回 Chrome，覆盖用户删除。入队，抑制结束后
   // 统一补处理（tombstone 照常产生并推送）。
-  let pendingRemoved: string[] = [];
+  let pendingRemoved: Array<{ id: string; info?: { removedNode: ChromeTreeNode } }> = [];
   const getC = async (): Promise<SyncCoordinator | null> => {
     const c = typeof coordinator === 'function' ? coordinator() : coordinator;
     return c instanceof Promise ? await c : c;
@@ -564,6 +587,12 @@ export function captureLocalEvents(
   };
 
   const handleRemoved = async (id: string, info?: { removedNode: ChromeTreeNode }) => {
+    // 插件自身发起的删除（removeTrashedNodes）优先消费豁免标记并回收映射，绝不产生墓碑。
+    if (pluginRemovedIds.delete(id)) {
+      const b0 = await getB();
+      b0?.removeByChromeId(id);
+      return;
+    }
     const c = await getC();
     if (!c) return;
     const b = await getB();
@@ -606,7 +635,7 @@ export function captureLocalEvents(
     );
     hooks?.onAnyEvent?.();
     if (suppressedValue) {
-      pendingRemoved.push(id);
+      pendingRemoved.push({ id, info });
       return;
     }
     await handleRemoved(id, info);
@@ -618,6 +647,8 @@ export function captureLocalEvents(
     );
     hooks?.onAnyEvent?.();
     if (suppressed.value) return;
+    // Firefox 分隔符（type='separator'）不是书签也不是文件夹，跳过避免误捕获为空文件夹
+    if (node.type === 'separator') return;
     const c = await getC();
     if (!c) return;
     const b = await getB();
@@ -661,7 +692,8 @@ export function captureLocalEvents(
     if (c.isReplicaIncomplete) return;
     const uuid = globalThis.crypto.randomUUID();
     b.map(id, uuid);
-    const meta: Metadata = { title: node.title, ...(node.url ? { url: node.url } : {}) };
+    const url = bookmarkUrl(node.url);
+    const meta: Metadata = { title: node.title, ...(url !== undefined ? { url } : {}) };
     // 按 Chrome 实际 index 生成 fractional position（顺序层接线：同一父下
     // 兄弟按 position 字典序收敛，修复「同步后按 uuid 重排」问题）
     const pos = computePosition(c, parentUuid, node.index ?? 0, null);
@@ -685,7 +717,13 @@ export function captureLocalEvents(
     const parent = c.replica.getParent(uuid);
     if (!parent) return;
     const current = c.replica.getNodeMeta(uuid) ?? {};
-    c.moveNode(uuid, parent, { ...current, title: change.title, url: change.url });
+    // Firefox 仅改标题时不含 url；其他浏览器也可能返回空字符串。
+    // 两者都不是有效的 URL 修改，不能把书签变成文件夹或给文件夹写空 URL（#84）。
+    const nextMeta: Metadata = { ...current, title: change.title };
+    const url = bookmarkUrl(change.url) ?? bookmarkUrl(current.url);
+    if (url !== undefined) nextMeta.url = url;
+    else delete nextMeta.url;
+    c.moveNode(uuid, parent, nextMeta);
     onLocalOp?.();
   };
 
@@ -729,7 +767,7 @@ export function captureLocalEvents(
       if (!v && pendingRemoved.length > 0) {
         const batch = pendingRemoved;
         pendingRemoved = [];
-        for (const id of batch) void handleRemoved(id);
+        for (const item of batch) void handleRemoved(item.id, item.info);
       }
     },
   };
@@ -1226,9 +1264,10 @@ async function ensureReachableNodes(
 
       const existingChromeId = bridge.toChromeId(childUuid);
       const title = (meta.title as string) ?? '';
-      const url = meta.url as string | undefined;
+      // 内容指纹以非空 URL 区分书签/文件夹，投影时必须使用同一个判据。
+      const url = bookmarkUrl(meta.url);
 
-      const createInChrome = async (): Promise<void> => {
+      const createInChrome = async (replaceMapping = false): Promise<void> => {
         // index 必须在 0..当前子节点数 之间，否则 chrome 报 "Index out of bounds"。
         const siblings = siblingsOf(parentChromeId);
         const createIndex = Math.max(
@@ -1261,6 +1300,9 @@ async function ensureReachableNodes(
           depth: (chromeNodes.get(parentChromeId)?.depth ?? 0) + 1,
         });
         chromeIds.add(created.id);
+        // 创建失败时保留旧映射，避免下轮误把旧节点当成新增；成功后只解绑
+        // 这个 uuid，不能移除同一 chromeId 上可能已经有效的新映射。
+        if (replaceMapping) bridge.removeByUuid(childUuid);
         bridge.map(created.id, childUuid);
       };
 
@@ -1272,8 +1314,18 @@ async function ensureReachableNodes(
         // 或已被搬到本空间落地区之外（跨空间拖拽），但映射仍在：按“未创建”
         // 重新创建，而不是 move 一个不属于本空间的 id。
         if (!chromeIds.has(existingChromeId) || !underLanding(existingChromeId)) {
-          bridge.removeByChromeId(existingChromeId);
-          await createInChrome();
+          await createInChrome(true);
+          continue;
+        }
+        // Chrome 不允许 book ↔ folder 原地转换（#84）。ID 可能被浏览器复用，
+        // 历史空 URL 元数据也可能造成类型错配。不能改动旧节点（尤其是有子节点的
+        // 文件夹），仅撤销错误映射并创建正确类型；原节点留给下一轮本机捕获。
+        const existing = chromeNodes.get(existingChromeId);
+        if (
+          bridge.toUuid(existingChromeId) !== childUuid ||
+          (bookmarkUrl(existing?.url) !== undefined) !== (url !== undefined)
+        ) {
+          await createInChrome(true);
           continue;
         }
         // Align parent/index and metadata. The node may exist in Chrome but
@@ -1308,11 +1360,11 @@ async function ensureReachableNodes(
           }
         }
         const after = siblingsOf(parentChromeId).find((n) => n.id === existingChromeId);
-        if (after && (after.title !== title || after.url !== url)) {
-          await chrome.update(existingChromeId, {
-            title,
-            ...(url !== undefined ? { url } : {}),
-          });
+        if (after) {
+          const changes: { title?: string; url?: string } = {};
+          if (after.title !== title) changes.title = title;
+          if (url !== undefined && bookmarkUrl(after.url) !== url) changes.url = url;
+          if (Object.keys(changes).length > 0) await chrome.update(existingChromeId, changes);
         }
       }
     }
@@ -1461,6 +1513,8 @@ export async function captureLocalTree(
 
   let captured = 0;
   const walk = async (node: ChromeTreeNode, parentUuid: string): Promise<void> => {
+    // Firefox 分隔符不是文件夹也不是书签：跳过避免误生成无标题空文件夹。
+    if (node.type === 'separator') return;
     // Firefox 内置默认书签文件夹（见 isFirefoxDefaultBookmarksFolder）：整棵跳过。
     if (isFirefoxDefaultBookmarksFolder(node, parentUuid)) return;
 
@@ -1521,7 +1575,8 @@ export async function captureLocalTree(
 
     const uuid = globalThis.crypto.randomUUID();
     bridge.map(node.id, uuid);
-    const meta: Metadata = { title: node.title, ...(node.url ? { url: node.url } : {}) };
+    const url = bookmarkUrl(node.url);
+    const meta: Metadata = { title: node.title, ...(url !== undefined ? { url } : {}) };
     // 按 Chrome 实际 index 生成 fractional position（与 onCreated 一致：
     // 捕获也保留用户已有的顺序）
     const pos = computePosition(coordinator, parentUuid, node.index ?? 0, null);
@@ -1645,18 +1700,30 @@ async function removeTrashedNodes(
     if (bridge.isLandingRoot(uuid)) continue;
     if (!reachable.has(uuid)) toDelete.push(info);
   }
+  // 建立父→子索引，便于 removeTree 删除整棵子树后一并清理子树内所有陈旧映射
+  const childIdsByParent = new Map<string, string[]>();
+  for (const n of chromeNodes.values()) {
+    if (!n.parentId) continue;
+    const arr = childIdsByParent.get(n.parentId);
+    if (arr) arr.push(n.chromeId);
+    else childIdsByParent.set(n.parentId, [n.chromeId]);
+  }
   toDelete.sort((a, b) => b.depth - a.depth); // deepest first
   for (const info of toDelete) {
     if (!chromeNodes.has(info.chromeId)) continue; // already removed via ancestor
-    // ★ 登记「本次是插件删的」。removeTree 会触发 onRemoved，而本函数刻意
-    // **保留映射**（删除判据就是映射），于是 handleRemoved 能查到 uuid →
-    // 若不登记，它会在抑制解除后被 `pendingRemoved` 补调当成「用户删书签」
-    // → `deleteNode` 墓碑 → **push 上云**，把本机丢数据升级成跨设备云端污染
-    // （实测某空间 3562 条 trash op 上云、可见树归零，2026-10-04）。
-    // 对照 `retireFallbackFolders`：它先丢映射再删，所以不发墓碑 —— 那是
-    // 「先摘映射」路线；本函数必须留映射，只能走「标记豁免」路线。
+    const subtreeIds: string[] = [];
+    const stack = [info.chromeId];
+    while (stack.length > 0) {
+      const cid = stack.pop()!;
+      if (subtreeIds.includes(cid)) continue;
+      subtreeIds.push(cid);
+      for (const ch of childIdsByParent.get(cid) ?? []) stack.push(ch);
+    }
     pluginRemovedIds.add(info.chromeId);
     await chrome.removeTree(info.chromeId);
-    chromeNodes.delete(info.chromeId);
+    for (const cid of subtreeIds) {
+      bridge.removeByChromeId(cid);
+      chromeNodes.delete(cid);
+    }
   }
 }

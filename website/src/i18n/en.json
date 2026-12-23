@@ -512,7 +512,8 @@
     "renewsOn": "Active until {date}. Manage or cancel in the Creem portal.",
     "checkoutFailed": "Failed to start checkout. Please try again later.",
     "portalFailed": "Failed to open the subscription portal. Please try again later.",
-    "close": "Close"
+    "close": "Close",
+    "currentPlanActive": "Current plan active"
   },
   "support": {
     "eyebrow": "Help Center",

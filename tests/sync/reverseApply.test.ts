@@ -110,6 +110,7 @@ function makeChrome(extraRootChildren: ChromeTreeNode[] = [], opts: { localRoots
       assertParentModifiable(props.parentId);
       const id = 'n' + ++seq;
       const parent = tree.get(props.parentId)!;
+      if (parent.url) throw new Error("Can't create a bookmark inside a URL node.");
       const kids = (parent.children ??= []);
       const idx = Math.min(props.index ?? kids.length, kids.length);
       const node: N = {
@@ -141,6 +142,10 @@ function makeChrome(extraRootChildren: ChromeTreeNode[] = [], opts: { localRoots
     update: async (id: string, changes: { title?: string; url?: string }) => {
       assertNodeModifiable(id);
       const node = tree.get(id)!;
+      // Chromium rejects setting a URL on a folder, including an empty URL.
+      if (!node.url && changes.url !== undefined) {
+        throw new Error("Can't set URL of a bookmark folder.");
+      }
       if (changes.title !== undefined) node.title = changes.title;
       if (changes.url !== undefined) node.url = changes.url;
       return { ...node };
@@ -253,6 +258,134 @@ describe('reverseApply (远端 → 本机 chrome 写回)', () => {
     const [updated] = await chrome.getChildren('1');
     expect(updated.title).toBe('新标题');
     expect(updated.url).toBe('https://new');
+  });
+
+  it('does not send an empty URL when updating a folder (#84)', async () => {
+    const bridge = new IdBridge();
+    const folder = await chrome.create({ parentId: '1', title: '旧文件夹' });
+    bridge.map(folder.id, 'empty-url-folder');
+    await receiveRemote('zzz-remote', (c) => {
+      c.createNodeWithId('empty-url-folder', BOOKMARKS_BAR_UUID, { title: '新文件夹', url: '' });
+      c.createNodeWithId('new-empty-url-folder', BOOKMARKS_BAR_UUID, {
+        title: '新建空 URL 文件夹',
+        url: '',
+      });
+    });
+
+    await reverseApply(chrome, coordinator, bridge);
+    const folders = await chrome.getChildren('1');
+    expect(folders).toHaveLength(2);
+    expect(folders.find((n) => n.id === folder.id)).toMatchObject({ title: '新文件夹' });
+    expect(folders.every((n) => n.url === undefined)).toBe(true);
+    await reverseApply(chrome, coordinator, bridge);
+    expect(await chrome.getChildren('1')).toHaveLength(2);
+  });
+
+  it('repairs a stale folder→bookmark mapping without deleting the local folder or children (#84)', async () => {
+    const bridge = new IdBridge();
+    const folder = await chrome.create({ parentId: '1', title: '本地文件夹' });
+    const localChild = await chrome.create({
+      parentId: folder.id,
+      title: '本地书签',
+      url: 'https://local.example',
+    });
+    bridge.map(folder.id, 'remote-bookmark');
+    await receiveRemote('zzz-remote', (c) => {
+      c.createNodeWithId('remote-bookmark', BOOKMARKS_BAR_UUID, {
+        title: '远端书签',
+        url: 'https://remote.example',
+      });
+    });
+
+    await reverseApply(chrome, coordinator, bridge);
+    const kids = await chrome.getChildren('1');
+    expect(kids).toHaveLength(2);
+    expect(kids.find((n) => n.id === folder.id)?.url).toBeUndefined();
+    expect(await chrome.getChildren(folder.id)).toMatchObject([
+      {
+        id: localChild.id,
+        url: 'https://local.example',
+      },
+    ]);
+    const bookmark = kids.find((n) => n.url === 'https://remote.example')!;
+    expect(bridge.toChromeId('remote-bookmark')).toBe(bookmark.id);
+    expect(bridge.toUuid(folder.id)).toBeNull();
+    await reverseApply(chrome, coordinator, bridge);
+    expect(await chrome.getChildren('1')).toHaveLength(2);
+  });
+
+  it('keeps the old node mapping when repair creation fails (#84)', async () => {
+    const bridge = new IdBridge();
+    const folder = await chrome.create({ parentId: '1', title: '本地文件夹' });
+    bridge.map(folder.id, 'remote-bookmark');
+    await receiveRemote('zzz-remote', (c) => {
+      c.createNodeWithId('remote-bookmark', BOOKMARKS_BAR_UUID, {
+        title: '远端书签',
+        url: 'https://remote.example',
+      });
+    });
+    chrome.create = async () => {
+      throw new Error('create failed');
+    };
+    await expect(reverseApply(chrome, coordinator, bridge)).rejects.toThrow('create failed');
+    expect(bridge.toUuid(folder.id)).toBe('remote-bookmark');
+    expect(bridge.toChromeId('remote-bookmark')).toBe(folder.id);
+    expect(await chrome.getChildren('1')).toMatchObject([{ id: folder.id, title: '本地文件夹' }]);
+  });
+
+  it('does not send empty URLs to a folder inside an account-root fallback (#84)', async () => {
+    const bridge = new IdBridge();
+    await receiveRemote('zzz-remote', (c) => {
+      c.createNodeWithId('account-folder', ACCOUNT_BOOKMARKS_BAR_UUID, { title: '账号内文件夹' });
+      c.createNodeWithId('account-child', 'account-folder', {
+        title: '账号内书签',
+        url: 'https://account.example',
+      });
+    });
+    await reverseApply(chrome, coordinator, bridge);
+    const fallbackId = bridge.toChromeId(ACCOUNT_BOOKMARKS_BAR_UUID)!;
+    const folderId = bridge.toChromeId('account-folder')!;
+    coordinator.moveNode('account-folder', ACCOUNT_BOOKMARKS_BAR_UUID, {
+      title: '修改账号内文件夹',
+      url: '',
+    });
+    await reverseApply(chrome, coordinator, bridge);
+    expect(bridge.toChromeId(ACCOUNT_BOOKMARKS_BAR_UUID)).toBe(fallbackId);
+    expect(bridge.toChromeId('account-folder')).toBe(folderId);
+    expect(await chrome.getChildren(fallbackId)).toMatchObject([
+      {
+        id: folderId,
+        title: '修改账号内文件夹',
+      },
+    ]);
+    expect(await chrome.getChildren(folderId)).toMatchObject([{ url: 'https://account.example' }]);
+  });
+
+  it('repairs a stale bookmark→folder mapping so remote children have a valid parent (#84)', async () => {
+    const bridge = new IdBridge();
+    const bookmark = await chrome.create({
+      parentId: '1',
+      title: '我的书签',
+      url: 'https://local.example',
+    });
+    bridge.map(bookmark.id, 'remote-folder');
+    await receiveRemote('zzz-remote', (c) => {
+      c.createNodeWithId('remote-folder', BOOKMARKS_BAR_UUID, { title: '远端文件夹' });
+      c.createNodeWithId('remote-child', 'remote-folder', {
+        title: '远端子书签',
+        url: 'https://remote.example',
+      });
+    });
+
+    await reverseApply(chrome, coordinator, bridge);
+    const kids = await chrome.getChildren('1');
+    expect(kids).toHaveLength(2);
+    expect(kids.find((n) => n.id === bookmark.id)?.url).toBe('https://local.example');
+    const folderId = bridge.toChromeId('remote-folder')!;
+    expect(folderId).not.toBe(bookmark.id);
+    expect(await chrome.getChildren(folderId)).toMatchObject([{ url: 'https://remote.example' }]);
+    await reverseApply(chrome, coordinator, bridge);
+    expect(await chrome.getChildren('1')).toHaveLength(2);
   });
 
   it('removes nodes that became unreachable (trashed remotely)', async () => {

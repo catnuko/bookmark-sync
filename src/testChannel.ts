@@ -80,8 +80,16 @@ async function handle(
       case 'bookmarks.create': {
         const node = await api.bookmarks.create({
           parentId: payload.parentId as string,
-          title: payload.title as string,
+          ...(payload.title !== undefined ? { title: payload.title as string } : {}),
           ...(payload.url ? { url: payload.url as string } : {}),
+          ...(payload.type ? { type: payload.type as string } : {}),
+        });
+        return { ok: true, node };
+      }
+      case 'bookmarks.update': {
+        const node = await api.bookmarks.update(payload.id as string, {
+          ...(payload.title !== undefined ? { title: payload.title as string } : {}),
+          ...(payload.url !== undefined ? { url: payload.url as string } : {}),
         });
         return { ok: true, node };
       }

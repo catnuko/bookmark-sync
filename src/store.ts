@@ -30,6 +30,7 @@ import {
   type ItemLimitState,
 } from './sync.js';
 import { decryptMoveOp, bindGateNeeded, isPaidPlan, type ChromeTreeNode } from './sync/index.js';
+import { decryptJson } from './sync/opCrypto.js';
 import {
   exportKey,
   importKey,
@@ -354,19 +355,42 @@ export async function doSetKeyByPhrase(): Promise<void> {
     showToast('danger', t('phrase_tooShortTitle'), t('phrase_tooShortSub'));
     return;
   }
+  const hadKey = await hasKey();
+  const prevKey = hadKey ? await exportKey() : '';
+  const prevPhrase =
+    ((await api.storage.local.get('crdt.passphrase'))['crdt.passphrase'] as string | undefined) ??
+    '';
+
   const ok = await setKeyFromPassphrase(phrase);
-  if (ok) {
-    resetCoordinator();
-    api.runtime.sendMessage({ type: 'bsync-reset-coordinator' });
-    state.keyMsg = t('phrase_setByKeyMsg');
-    state.keyPhraseInput = '';
-    state.keyValue = await exportKey();
-    state.hasKeyNow = true;
-    showToast('success', t('phrase_setByKeyTitle'), t('phrase_setByKeySub'));
-  } else {
+  if (!ok) {
     state.keyMsg = t('phrase_setFail');
     showToast('danger', t('phrase_lenTitle'), t('phrase_notSet'));
+    return;
   }
+  if (state.session) {
+    const check = await verifyPassphrase();
+    if (check === 'wrong') {
+      if (prevKey) await importKey(prevKey);
+      else await clearLocalKey();
+      if (prevPhrase) await api.storage.local.set({ 'crdt.passphrase': prevPhrase });
+      else await api.storage.local.remove('crdt.passphrase');
+      state.keyMsg = t('gate_errWrong');
+      showToast('danger', t('gate_errWrong'), '');
+      return;
+    }
+  }
+  await api.storage.local.set({ 'crdt.passphrase': phrase });
+  await api.storage.local.remove('lastDecryptErrors');
+  state.passphraseStored = phrase;
+  state.lastDecryptErrors = null;
+  resetCoordinator();
+  Promise.resolve(api.runtime.sendMessage({ type: 'bsync-reset-coordinator' })).catch(() => {});
+  state.keyMsg = t('phrase_setByKeyMsg');
+  state.keyPhraseInput = '';
+  state.keyValue = await exportKey();
+  state.hasKeyNow = true;
+  showToast('success', t('phrase_setByKeyTitle'), t('phrase_setByKeySub'));
+  if (state.session) void syncNow();
 }
 
 // ---- 口令门禁：登录后必须先过这关才能进主界面 ----
@@ -404,12 +428,28 @@ async function verifyPassphrase(): Promise<'ok' | 'wrong' | 'unchecked'> {
       .limit(1)
       .maybeSingle();
     if (error) return 'unchecked';
-    if (!data?.op) return 'ok'; // 云端还没有 op（刚设过口令还没播种）：无数据可验
+    if (data?.op) {
+      const key = await ensureLocalKey();
+      if (!key) return 'unchecked';
+      // AAD 用这把 op 自己那行的 space_id（不是我们挑空间时的 id）：口令对但空间
+      // 对不上也会解不开，别把「拿错空间」误报成「口令错」。
+      await decryptMoveOp(data.op, key, data.space_id);
+      return 'ok';
+    }
+    // op_log 为空时可能是 GC 刚把全部 op 压缩进了 bsync_snapshots：必须继续验快照，
+    // 否则错口令会被当成「无数据可验」直接放行进主界面。
+    const { data: snap, error: snapErr } = await supabase
+      .from('bsync_snapshots')
+      .select('data, space_id')
+      .in('space_id', ids)
+      .order('id', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (snapErr) return 'unchecked';
+    if (!snap?.data) return 'ok'; // 云端既无 op 也无快照（全新账号尚未播种）
     const key = await ensureLocalKey();
     if (!key) return 'unchecked';
-    // AAD 用这把 op 自己那行的 space_id（不是我们挑空间时的 id）：口令对但空间
-    // 对不上也会解不开，别把「拿错空间」误报成「口令错」。
-    await decryptMoveOp(data.op, key, data.space_id);
+    await decryptJson(snap.data, key, snap.space_id);
     return 'ok';
   } catch {
     // 查询失败走上面的 error 分支，能到这里基本只有解密本身失败 = 口令不对
@@ -493,9 +533,9 @@ export async function refreshSpacesDevices(): Promise<boolean> {
     state.spaces = sp;
     state.activeSpace = bound;
     state.boundStale = !!stale;
-    // 把已经拿到的绑定 id 直接传下去。不传的话 listDevices 会自己再查一遍
-    // bsync_spaces——首屏关键路径上白白多一次往返（见 lib/uiCache.ts 的说明）。
-    state.devices = await listDevices(bound?.id ?? null);
+    // 一次查询拉回当前用户全部空间的设备（RLS 自动限定本人空间，无额外往返），
+    // 使各空间的设备计数（deviceCountForSpace）与设备所属空间名（deviceSpaceName）均准确。
+    state.devices = sp.length ? await listDevices() : [];
     state.myDeviceId = await getDeviceId();
     syncBindGate();
     void persistUiCache();
@@ -1193,11 +1233,13 @@ export async function submit(): Promise<void> {
   }
 }
 
-export async function logout(): Promise<void> {
-  await supabase.auth.signOut();
-  // **不要**清 `boundSpaceId`：绑定是「账号 × 设备」的事实，同账号重登必须还是
-  // 原来的绑定（清掉的话每次重登都会被当成新设备、重新问一遍「加入哪个空间」）。
-  // 换账号由记录里的归属账号兜住——`parseBinding` 判到不符即按从未绑定处理。
+/**
+ * 退出登录 / 注销账户共用的本地状态清理。
+ * **不要**清 `boundSpaceId`：绑定是「账号 × 设备」的事实，同账号重登必须还是
+ * 原来的绑定（清掉的话每次重登都会被当成新设备、重新问一遍「加入哪个空间」）。
+ * 换账号由记录里的归属账号兜住——`parseBinding` 判到不符即按从未绑定处理。
+ */
+function clearSessionState(): void {
   state.session = null;
   state.profile = null;
   state.serverCount = null;
@@ -1210,12 +1252,55 @@ export async function logout(): Promise<void> {
   state.bindGateVisible = false;
   state.canCreateSpace = false;
   state.bindSpaces = [];
+  state.phraseGateVisible = false;
+  state.hasKeyNow = false;
+  state.keyValue = '';
+  state.passphraseStored = '';
+  state.keyPhraseInput = '';
+  state.keyMsg = '';
+  state.lastDecryptErrors = null;
   state.drawer = '';
   state.armed = '';
+}
+
+async function clearLocalSecrets(): Promise<void> {
+  try {
+    await clearLocalKey();
+    await api.storage.local.remove(['crdt.passphrase', 'lastDecryptErrors']);
+    resetCoordinator();
+    Promise.resolve(api.runtime.sendMessage({ type: 'bsync-reset-coordinator' })).catch(() => {});
+  } catch {
+    /* storage 不可用时忽略 */
+  }
+}
+
+export async function logout(): Promise<void> {
+  await supabase.auth.signOut();
+  await clearLocalSecrets();
+  clearSessionState();
   state.status = t('toast_loggedOut');
   // 首屏缓存跟着会话走：不清的话，换账号登录会把上个账号的空间名/设备名先画出来。
   await clearUiCache();
   showToast('info', t('toast_loggedOut'), '');
+}
+
+// ---- 注销账户（自助删除）----
+// 调 bsync_delete_account（迁移 0056）：服务端删 auth.users 行，bsync_* 外键
+// on delete cascade 级联清理全部云端数据，并按 0023 口径写审计日志。
+// 浏览器本地书签不在任何删除路径上，天然保留；这里只清会话与本地状态。
+export async function deleteAccount(): Promise<void> {
+  const { error } = await supabase.rpc('bsync_delete_account');
+  if (error) {
+    showToast('danger', t('delacct_failTitle'), describeError(error));
+    throw error;
+  }
+  // 账户已在服务端删除：signOut 只是清本地会话（远端 /logout 会 401，忽略即可）。
+  await supabase.auth.signOut().catch(() => {});
+  await clearLocalSecrets();
+  clearSessionState();
+  state.status = t('delacct_doneTitle');
+  await clearUiCache();
+  showToast('success', t('delacct_doneTitle'), t('delacct_doneSub'));
 }
 
 // ---- 弹窗抽屉 / 设置页导航 ----
@@ -1476,9 +1561,15 @@ export const quotaFoot = computed(() => {
   return spaceName ? t('quota_footSpace', spaceName, remain) : remain;
 });
 
-export const quotaBtn = computed(() => {
-  const p = state.profile?.plan;
+export const quotaBtn = computed((): 'upgrade' | 'manage' | 'none' => {
+  const prof = state.profile;
+  const p = prof?.plan;
   if (!p || p === 'free') return 'upgrade';
+  // 0058 返回 has_subscription：手工授予（微信转账等）或 lifetime 无 Creem 客户门户记录，
+  // 点「管理」会撞 404 no_subscription；手工 Plus 仍可升级 Pro，手工 Pro / Lifetime 隐藏按钮。
+  if (prof?.has_subscription === false) {
+    return p === 'plus' || p === 'premium' ? 'upgrade' : 'none';
+  }
   return 'manage';
 });
 

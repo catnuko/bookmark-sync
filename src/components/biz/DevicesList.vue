@@ -6,7 +6,10 @@
       {{ t('devices_title') }}
     </h4>
     <ListGroup v-if="state.devices.length">
-      <ListRow v-for="d in state.devices" :key="d.device_id">
+      <ListRow
+        v-for="d in state.devices"
+        :key="`${d.space_id ?? d.last_space_id ?? ''}:${d.device_id}`"
+      >
         <template #leading>
           <component :is="isMobile(d) ? Smartphone : Monitor" :stroke-width="1.75" />
         </template>
