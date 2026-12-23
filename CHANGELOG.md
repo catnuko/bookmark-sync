@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.22.0](https://github.com/catnuko/bookmark-sync/compare/v2.21.0...v2.22.0) (2026-12-23)
+
+
+### Features
+
+* account deletion, sync reliability, security and billing fixes ([fe79c43](https://github.com/catnuko/bookmark-sync/commit/fe79c432fdc12191dd86435e2aed423e0ee12931))
+* **options:** 自助注销账户 —— 危险操作区入口 + 二次确认弹窗 + bsync_delete_account RPC ([16887af](https://github.com/catnuko/bookmark-sync/commit/16887afd68bd0f799cd4720cf36df20d63750f67))
+* **options:** 自助注销账户 —— 危险操作区入口 + 二次确认弹窗 + bsync_delete_account RPC ([57f7b22](https://github.com/catnuko/bookmark-sync/commit/57f7b2222ad6a4a6b27d4dca8a2edfb8d0cc56ed))
+
+
+### Bug Fixes
+
+* **billing,ui:** 闭环 Creem 退款与跨档升级状态、补齐 0058 迁移与多空间设备计数 ([eb80896](https://github.com/catnuko/bookmark-sync/commit/eb80896bde60cd5ae47c136bb4a942c559ec6975))
+* **bridge,auth:** 适配双子树清空与离线懒启动、修复 Firefox 标题/分隔符与口令闭环 ([8bb6e1b](https://github.com/catnuko/bookmark-sync/commit/8bb6e1bb2b1f09bc154f1e3f32b846847236de64))
+* **crdt,sync:** 改为迭代式 apply_op 防 OOM、修复排序键反转及 GC/outbox 丢数据 ([e32e1c2](https://github.com/catnuko/bookmark-sync/commit/e32e1c22c094e364127b09b56ab88175c572b414))
+* **security:** 脱敏公开反馈 Issue 邮箱、下线遗留快照 RPC 并门控开发凭据注入 ([cb85aff](https://github.com/catnuko/bookmark-sync/commit/cb85aff2df0ed1e5244779a659c9a669362fda6b))
+* **sync:** prevent folder URL updates and repair stale bookmark mappings ([#84](https://github.com/catnuko/bookmark-sync/issues/84)) ([b4d1888](https://github.com/catnuko/bookmark-sync/commit/b4d18885131d247e586619441c3fd3d721fc14cd))
+
 ## [2.21.0](https://github.com/catnuko/bookmark-sync/compare/v2.20.0...v2.21.0) (2026-11-07)
 
 
