@@ -111,26 +111,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # 全自动发版：release PR 无需人工合并，检测到即自动合并。
-      # 注意：必须用 merge commit（--merge），release-please 靠 merge commit message 识别发布。
-      # 注意（v4 输出语义，踩坑两次）：pr/prs 仅在「release 已创建」的轮次有值，
-      # 创建 release PR 的轮次里是 unset；release_created（根组件）无 release 时也是
-      # unset 而非 'false'。因此条件必须用 releases_created != 'true' + prs_created == 'true'。
+      # 全自动发版：首次创建及失败后重跑都查询已存在的、待发布的版本 PR。
+      # release-please 遇到未变化的已有 PR 时 prs_created=false；不能用这个输出
+      # 决定是否合并。脚本只允许本仓库 GitHub Actions bot 的版本文件 PR，
+      # 用 match-head-commit 防止检查后 PR 内容变化；不使用管理员绕过。
       - name: Auto-merge release PR
-        if: (steps.release.outputs.releases_created || steps.release_retry.outputs.releases_created) != 'true' && (steps.release.outputs.prs_created || steps.release_retry.outputs.prs_created) == 'true'
+        id: merge_release
+        if: (steps.release.outputs.releases_created || steps.release_retry.outputs.releases_created) != 'true' && inputs.tag == ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # 显式指定仓库，双保险：即使 checkout 失效也不依赖本地 git 上下文
           GH_REPO: ${{ github.repository }}
-          PRS_JSON: ${{ steps.release.outputs.prs || steps.release_retry.outputs.prs }}
-        run: |
-          echo "$PRS_JSON" | jq -c '.[]' | while read -r pr; do
-            PR_NUMBER=$(echo "$pr" | jq -r '.number // empty')
-            if [ -n "$PR_NUMBER" ]; then
-              echo "Auto-merging release PR #$PR_NUMBER"
-              gh pr merge --merge "$PR_NUMBER" --delete-branch=false
-            fi
-          done
+        run: bash .github/scripts/merge-release-pr.sh
 
       # ★ 合并动作本身**不会**触发第二轮：合并用的是 GITHUB_TOKEN，而 GitHub 规定
       # 「由 GITHUB_TOKEN 引发的事件不会再创建新的 workflow run」（防递归）。
@@ -138,9 +129,9 @@ jobs:
       # `actions/runs?head_sha=...` 查询返回 total_count=0）。此前一直靠「人工合并」
       # （人的身份）绕开这条规则；a17dec4 把自动合并修好之后，反而断在这里。
       # workflow_dispatch 是这条规则的**例外**，所以合并完自己踢一脚。
-      # 第二轮里 releases_created == 'true'，本步骤会被上面的 if 跳过，不会自激循环。
+      # 只在确实合并了版本 PR 时派发；无 PR / 已建 Release 都不会自激循环。
       - name: Dispatch next run to create tag/Release
-        if: (steps.release.outputs.releases_created || steps.release_retry.outputs.releases_created) != 'true' && (steps.release.outputs.prs_created || steps.release_retry.outputs.prs_created) == 'true'
+        if: steps.merge_release.outputs.merged == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
