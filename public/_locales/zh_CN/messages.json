@@ -1019,6 +1019,17 @@
   "toast_itemLimitSub": {
     "message": "删除部分书签后新增会继续同步，或升级到 Plus"
   },
+  "toast_fallbackReviewTitle": {
+    "message": "检测到疑似旧版回退文件夹"
+  },
+  "toast_fallbackReviewSub": {
+    "message": "「$TITLE$」可能是旧的同步文件夹，已暂停上传。请先备份并核对独有书签。移动或重命名该文件夹会让它作为普通目录上传，可能产生重复。",
+    "placeholders": {
+      "title": {
+        "content": "$1"
+      }
+    }
+  },
   "toast_deviceLimitTitle": {
     "message": "设备数量已达上限"
   },

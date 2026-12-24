@@ -1019,6 +1019,17 @@
   "toast_itemLimitSub": {
     "message": "New bookmarks resume syncing after you delete some, or upgrade to Plus"
   },
+  "toast_fallbackReviewTitle": {
+    "message": "Possible legacy fallback folder detected"
+  },
+  "toast_fallbackReviewSub": {
+    "message": "\"$TITLE$\" may be an old sync folder, so uploading is paused. Back up your bookmarks and check for unique items first. Moving or renaming this folder will upload it as an ordinary folder and may create duplicates.",
+    "placeholders": {
+      "title": {
+        "content": "$1"
+      }
+    }
+  },
   "toast_deviceLimitTitle": {
     "message": "Device limit reached"
   },

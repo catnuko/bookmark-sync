@@ -43,6 +43,20 @@
           </Button>
         </ListRow>
       </ListGroup>
+      <Alert
+        v-if="state.fallbackReviewState?.items?.length"
+        variant="warning"
+        class="mt-3"
+        data-test="fallback-review-banner"
+      >
+        <TriangleAlert :stroke-width="1.75" />
+        <span>{{
+          t(
+            'toast_fallbackReviewSub',
+            state.fallbackReviewState.items[0]?.title || t('sync_recoveredRoot'),
+          )
+        }}</span>
+      </Alert>
       <p
         class="mt-2 ml-3 text-caption leading-(--text-caption--line-height) text-(--text-secondary-c)"
       >
@@ -53,9 +67,10 @@
 </template>
 
 <script setup>
-import { List, LoaderCircle, RefreshCw } from '@lucide/vue';
+import { List, LoaderCircle, RefreshCw, TriangleAlert } from '@lucide/vue';
 import { state, syncNow, fmtRelative, usedCount } from '../store.js';
 import { t } from '../lib/i18n.js';
+import Alert from './ui/alert/Alert.vue';
 import Badge from './ui/badge/Badge.vue';
 import Button from './ui/button/Button.vue';
 import ListGroup from './biz/ListGroup.vue';

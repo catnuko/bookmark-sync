@@ -41,6 +41,20 @@ export { contentKey } from './contentFingerprint.js';
 export { resolveRoots } from './rootResolver.js';
 export type { RootResolution } from './rootResolver.js';
 
+// 丢失映射的旧版回退文件夹：捕获前识别 / 复用 / 暂缓（#88）。
+export {
+  reconcileLegacyFallbackRoots,
+  LEGACY_FALLBACK_OVERLAP_THRESHOLD,
+  ACCOUNT_LANDING_ROOT_UUIDS,
+} from './legacyFallback.js';
+export type {
+  LegacyFallbackAdoption,
+  LegacyFallbackReconcileOptions,
+  LegacyFallbackReconcileResult,
+  LegacyFallbackReviewItem,
+  LegacyFallbackReviewReason,
+} from './legacyFallback.js';
+
 // 设备 ↔ 空间的绑定决策（首绑该不该问用户，见 binding.ts 的文件注释）。
 export {
   firstBindAction,

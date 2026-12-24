@@ -29,7 +29,13 @@ import {
   type SyncRunResult,
   type ItemLimitState,
 } from './sync.js';
-import { decryptMoveOp, bindGateNeeded, isPaidPlan, type ChromeTreeNode } from './sync/index.js';
+import {
+  decryptMoveOp,
+  bindGateNeeded,
+  isPaidPlan,
+  type ChromeTreeNode,
+  type LegacyFallbackReviewItem,
+} from './sync/index.js';
 import { decryptJson } from './sync/opCrypto.js';
 import {
   exportKey,
@@ -118,6 +124,8 @@ export const state = reactive({
   lastDecryptErrors: null as DecryptErrors | null,
   // 条数超额状态（sync.ts 落盘）：非空 = 云端有书签没传上去。持续状态，不是 toast。
   itemLimitState: null as ItemLimitState | null,
+  // 疑似旧回退文件夹暂缓提示（sync.ts 落盘）：非空 = 需要用户备份并核对独有书签后处理旧文件夹。
+  fallbackReviewState: null as { items: LegacyFallbackReviewItem[]; at: number } | null,
 
   // 密钥
   keyValue: '',
@@ -988,6 +996,7 @@ export async function refreshStatus(extra?: string): Promise<void> {
     'lastSyncSummary',
     'lastDecryptErrors',
     'itemLimitState',
+    'fallbackReviewState',
   ]);
   state.lastSyncAt = (s.lastSyncAt as number | undefined) ?? null;
   state.lastSyncStatus = (s.lastSyncStatus as string | undefined) ?? '';
@@ -995,6 +1004,9 @@ export async function refreshStatus(extra?: string): Promise<void> {
   state.lastSyncSummary = (s.lastSyncSummary as string | undefined) ?? '';
   state.lastDecryptErrors = (s.lastDecryptErrors as DecryptErrors | undefined) ?? null;
   state.itemLimitState = (s.itemLimitState as ItemLimitState | undefined) ?? null;
+  state.fallbackReviewState =
+    (s.fallbackReviewState as { items: LegacyFallbackReviewItem[]; at: number } | undefined) ??
+    null;
   if (extra) showToast('info', extra);
 }
 
@@ -1158,7 +1170,12 @@ export async function syncNow(opts: boolean | { force?: boolean } = {}): Promise
     if (r.ok) {
       // 条数超额时同步本身是成功的（拉取/删除都正常），但新书签推不上去。
       // 只弹一条 warning 覆盖掉「同步完成」，否则用户会以为新加的书签已经上传。
-      if (r.itemLimitBlocked) {
+      if (r.fallbackReview?.length) {
+        // 疑似旧版回退文件夹无法唯一确认：已暂缓捕获（不上传、不删除）。
+        // 必须给出明确可恢复提示，不能静默，也不能让用户以为数据丢了。
+        const title = r.fallbackReview[0]?.title || t('sync_recoveredRoot');
+        showToast('warning', t('toast_fallbackReviewTitle'), t('toast_fallbackReviewSub', title));
+      } else if (r.itemLimitBlocked) {
         showToast('warning', t('toast_itemLimitTitle'), t('toast_itemLimitSub'));
       } else {
         showToast('success', t('toast_syncDone'), summaryText(parseSummary(state.lastSyncSummary)));

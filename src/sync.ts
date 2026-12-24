@@ -24,6 +24,7 @@ import {
   MemoryOpLogTransport,
   captureLocalEvents,
   captureLocalTree as captureUnmappedTree,
+  reconcileLegacyFallbackRoots,
   retireFallbackFolders,
   IdBridge,
   IS_FIREFOX,
@@ -41,6 +42,7 @@ import type {
   CaptureEventHooks,
   ChromeBookmarksAPI,
   ChromeTreeNode,
+  LegacyFallbackReviewItem,
   PullOutcome,
   RootResolution,
 } from './sync/index.js';
@@ -71,6 +73,14 @@ const IDMAP_PREFIX = 'crdt.idmap.';
  * 见 chromeBridge.retireFallbackFolders。
  */
 const FALLBACK_PREFIX = 'crdt.fallbackRoots.';
+/**
+ * 歧义/低置信候选文件夹的暂缓记录（按空间分区，见 legacyFallback.ts）。
+ * 下轮即使目标根已有新回退文件夹，这些旧候选仍必须整棵跳过捕获——
+ * 否则它们会在第二轮被当普通文件夹上传（#88）。
+ */
+const FALLBACK_REVIEW_PREFIX = 'crdt.fallbackReview.';
+/** UI 展示用的最近一次「疑似旧回退文件夹」提示（全局，随当前绑定空间）。 */
+const FALLBACK_REVIEW_STATE_KEY = 'fallbackReviewState';
 /** 历史（全局）键：仅 resetSyncState 清理用。 */
 const LEGACY_KEYS = ['crdt.afterId', 'crdt.counter', 'crdt.idmap'];
 /**
@@ -103,6 +113,16 @@ const afterIdKey = (spaceId: string): string => AFTER_ID_PREFIX + spaceId;
 const counterKey = (spaceId: string): string => COUNTER_PREFIX + spaceId;
 const idmapKey = (spaceId: string): string => IDMAP_PREFIX + spaceId;
 const fallbackKey = (spaceId: string): string => FALLBACK_PREFIX + spaceId;
+const fallbackReviewKey = (spaceId: string): string => FALLBACK_REVIEW_PREFIX + spaceId;
+
+/** 只用于判断 review 是否变化（避免正常轮次无意义写/清空 storage）。 */
+function reviewSignature(items: LegacyFallbackReviewItem[]): string {
+  return JSON.stringify(
+    items
+      .map((i) => [i.folderId, i.title, i.reason, i.landingUuid ?? '', i.overlapRatio ?? 0])
+      .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+  );
+}
 
 /** 取 chrome.bookmarks（MV3 声明了 bookmarks 权限，扩展上下文内恒存在）。 */
 function nativeBookmarks(): ChromeBookmarksAPI | undefined {
@@ -198,6 +218,11 @@ export type SyncRunResult =
        * 只是新书签推不上去，UI 要提示用户删减或升级。
        */
       itemLimitBlocked?: boolean;
+      /**
+       * 疑似旧回退文件夹但无法唯一可靠识别：相关文件夹已暂缓捕获（不上传、
+       * 不删除），需要用户备份并核对独有书签后处理旧文件夹恢复（#88）。
+       */
+      fallbackReview?: LegacyFallbackReviewItem[];
       /** 同步途中空间被换绑/密钥被重置：本轮投影放弃，但数据不丢。 */
       superseded?: boolean;
     }
@@ -583,8 +608,9 @@ async function clearNativeBookmarks(): Promise<void> {
   }
   // Chromium 的「书签菜单」容器与落地根回退文件夹均已随上面一并删掉 → 清掉记录。
   try {
-    await api.storage.local.remove(MENU_FOLDER_KEY);
+    await api.storage.local.remove([MENU_FOLDER_KEY, FALLBACK_REVIEW_STATE_KEY]);
     await removeAllScoped(FALLBACK_PREFIX);
+    await removeAllScoped(FALLBACK_REVIEW_PREFIX);
   } catch {
     /* ignore */
   }
@@ -1010,13 +1036,109 @@ async function runSyncOnce(_opts: unknown = {}): Promise<SyncRunResult> {
       return { ok: true, pushed: 0, pulled: pull.applied, superseded: true };
     }
 
+    // 1.9) 捕获前处理「丢失映射但遗留本机」的旧回退文件夹（#88）。
+    //   重装扩展后 idmap/fallback 被清空，旧「账号书签栏」回退只剩 Chrome 里
+    //   一棵普通目录；若直接走 capture 会整棵按普通文件夹上传，随后投影又建
+    //   一个新回退目录。必须在捕获前识别：唯一可靠时复用并持久化 fallback，
+    //   子树照常内容认领；歧义/低置信时把候选放进 skip 列表并落盘，本轮和
+    //   后续轮次都不上传、不删除，同时给用户可恢复提示。
+    const bookmarks = nativeBookmarks();
+    let fallbackReview: LegacyFallbackReviewItem[] = [];
+    let legacySkippedIds: ReadonlySet<string> | undefined;
+    if (bookmarks) {
+      const bridge = await ensureActiveBridge(active);
+      const firstRecovery = !bridge.hasUserMappings() && bridge.fallbackEntries().length === 0;
+      const replicaIncomplete = coordinator.isReplicaIncomplete || allDecryptErrors.length > 0;
+      // 首次恢复遇到不完整 replica：不能只跳过识别继续 capture/reverseApply ——
+      // 反向投影会先新建一个回退文件夹，下一轮就不满足「首次恢复」条件，旧回退
+      // 文件夹将永久失去被识别的机会并可能被当普通目录上传。直接以已有的
+      // replica_incomplete 失败返回（在捕获/反向投影之前，不落任何状态），
+      // 等下次 replica 完整再识别；正常轮次不受影响。
+      if (firstRecovery && replicaIncomplete) {
+        console.warn(
+          '[bsync] 首次恢复期间本地副本不完整，已中止本轮（不捕获、不投影），待副本完整后再识别旧回退文件夹',
+        );
+        return { ok: false, reason: 'replica_incomplete' };
+      }
+      // 读 review 失败必须中止本轮（外层 catch → ok:false），绝不能当空后
+      // 继续走 capture 上传。
+      const reviewKey = fallbackReviewKey(active.id);
+      const stored = await api.storage.local.get(reviewKey);
+      const rec = stored?.[reviewKey] as { items?: LegacyFallbackReviewItem[] } | undefined;
+      const previousReview = Array.isArray(rec?.items) ? rec.items : [];
+
+      // 正常轮次（非首次恢复且无遗留 review）直接早退：不调用识别、不额外
+      // getTree、不构建 CRDT 索引，也不写/清空 review storage。
+      if ((firstRecovery && !replicaIncomplete) || previousReview.length > 0) {
+        const { rootChromeId } = await resolveActiveRoots(active.id);
+        const legacy = await reconcileLegacyFallbackRoots(bookmarks, coordinator, bridge, {
+          fallbackRootTitle: t('sync_recoveredRoot'),
+          rootChromeId,
+          previousReview,
+          replicaIncomplete,
+        });
+        fallbackReview = legacy.review;
+        if (legacy.skippedFolderIds.length > 0) {
+          legacySkippedIds = new Set(legacy.skippedFolderIds);
+        }
+        const reviewChanged = reviewSignature(legacy.review) !== reviewSignature(previousReview);
+        if (legacy.review.length > 0) {
+          console.warn(
+            '[bsync] 疑似旧回退文件夹无法唯一确认，已暂缓捕获（不上传、不删除）: ' +
+              legacy.review
+                .map((r) => `${r.title}(${r.folderId}) ${r.reason}=${r.overlapRatio ?? 0}`)
+                .join(', '),
+          );
+        }
+        if (legacy.adopted.length > 0) {
+          console.log(
+            '[bsync] 识别并复用旧回退文件夹: ' +
+              legacy.adopted
+                .map(
+                  (a) =>
+                    `${a.title}(${a.folderId})→${a.landingUuid} overlap=${a.overlapRatio.toFixed(2)}`,
+                )
+                .join(', '),
+          );
+        }
+        if (reviewChanged || legacy.adopted.length > 0) {
+          try {
+            if (reviewChanged) {
+              const at = Date.now();
+              if (legacy.review.length > 0) {
+                await api.storage.local.set({
+                  [reviewKey]: { items: legacy.review, at },
+                  [FALLBACK_REVIEW_STATE_KEY]: { items: legacy.review, at },
+                });
+              } else {
+                await api.storage.local.remove([reviewKey, FALLBACK_REVIEW_STATE_KEY]);
+              }
+            }
+            if (legacy.adopted.length > 0) {
+              // 立即持久化 fallback/mapping：即使本轮后续 push 失败或 SW 被回收，
+              // 下一轮也不会把它重新当普通目录。
+              await api.storage.local.set({
+                [idmapKey(active.id)]: bridge.snapshot(),
+                [fallbackKey(active.id)]: bridge.fallbackSnapshot(),
+              });
+            }
+          } catch (e) {
+            // 落盘失败：清掉内存桥并中止本轮，不能让未持久化的认领/跳过状态
+            // 继续走 capture 上传；下一轮从持久层重建重试。
+            dropBridgeCache(active.id);
+            throw e;
+          }
+        }
+      }
+    }
+
     // 2) 重扫描本地树（每轮执行，幂等）：为未映射节点补建 MoveOp。
     //    替代旧「仅云端为空时播种」——批量导入中途关浏览器、事件被静默丢弃
     //    （父未映射/未设口令窗口/SW 冷启动竞态）、第二台设备本地书签（云端
     //    非空时旧实现不播种），这些孤儿在旧实现下永不同步。重扫描让「任一
     //    设备有而服务端没有的都保留」（并集合并）真正成立。
     //    didSeedThisRun 仅用于 UI 一次性提示（首台设备云端为空时的首次上传）。
-    const captured = await captureLocalTree(coordinator, active);
+    const captured = await captureLocalTree(coordinator, active, legacySkippedIds);
     const didSeedThisRun = captured > 0 && hadNoWatermark && pull.applied === 0;
     if (captured > 0) {
       console.log(
@@ -1159,6 +1281,7 @@ async function runSyncOnce(_opts: unknown = {}): Promise<SyncRunResult> {
       decryptFailed: allDecryptErrors.length,
       unplaced,
       itemLimitBlocked,
+      ...(fallbackReview.length > 0 ? { fallbackReview } : {}),
     };
   } catch (e) {
     // 服务端语义码直接作为 reason（push/pull 抛出的 PostgREST 错误 message
@@ -1744,13 +1867,20 @@ function dropBridgeCache(spaceId?: string): void {
 export async function captureLocalTree(
   coordinator: SyncCoordinator,
   space: SpaceInfo,
+  skipChromeIds?: ReadonlySet<string>,
 ): Promise<number> {
   if (!space?.id) return 0;
   const bridge = await ensureActiveBridge(space);
   const bookmarks = nativeBookmarks();
   if (!bookmarks) return 0;
   const { rootChromeId } = await resolveActiveRoots(space.id);
-  const captured = await captureUnmappedTree(bookmarks, coordinator, bridge, rootChromeId);
+  const captured = await captureUnmappedTree(
+    bookmarks,
+    coordinator,
+    bridge,
+    rootChromeId,
+    skipChromeIds,
+  );
   if (captured > 0) await flushPersist();
   return captured;
 }
@@ -1850,6 +1980,7 @@ export async function resetSyncState(): Promise<void> {
     'lastSyncError',
     'lastDecryptErrors',
     'itemLimitState',
+    FALLBACK_REVIEW_STATE_KEY,
     'lastUsedReport',
     'lastUsedReportError',
     'lastGcAt',
@@ -1864,6 +1995,7 @@ export async function resetSyncState(): Promise<void> {
   await removeAllScoped(COUNTER_PREFIX);
   await removeAllScoped(IDMAP_PREFIX);
   await removeAllScoped(FALLBACK_PREFIX);
+  await removeAllScoped(FALLBACK_REVIEW_PREFIX);
   // 清除 IndexedDB 中的 CRDT 持久化状态（ops/snapshot/uuidMapping/meta）
   try {
     await new Promise<void>((resolve, reject) => {

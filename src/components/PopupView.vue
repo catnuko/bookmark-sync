@@ -21,6 +21,20 @@
         <span>{{ t('popup_keyBanner') }}</span>
       </Alert>
 
+      <Alert
+        v-if="state.fallbackReviewState?.items?.length"
+        variant="warning"
+        data-test="fallback-review-banner"
+      >
+        <TriangleAlert :stroke-width="1.75" />
+        <span>{{
+          t(
+            'toast_fallbackReviewSub',
+            state.fallbackReviewState.items[0]?.title || t('sync_recoveredRoot'),
+          )
+        }}</span>
+      </Alert>
+
       <QuotaCard />
 
       <Button id="syncNow" size="xl" :disabled="state.syncBusy" @click="syncNow()">
@@ -133,6 +147,7 @@ import {
   Plus,
   RefreshCw,
   Star,
+  TriangleAlert,
   User,
 } from '@lucide/vue';
 import { state, openDrawer, closeDrawer, syncNow, syncState, planLabel } from '../store.js';

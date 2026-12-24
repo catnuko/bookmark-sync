@@ -312,6 +312,14 @@ export class IdBridge {
     return this.protectedIds.has(chromeId);
   }
 
+  /** 本空间是否已有任何非预置根的用户映射（含回退文件夹映射）。 */
+  hasUserMappings(): boolean {
+    for (const cid of this.forward.keys()) {
+      if (!this.protectedIds.has(cid)) return true;
+    }
+    return this.fallbackChromeIds.size > 0;
+  }
+
   /** 该 chromeId 是否是本空间某个落地根的**回退文件夹**（bsync 建的占位）。 */
   isFallbackChromeId(chromeId: string): boolean {
     return this.fallbackChromeIds.has(chromeId);
@@ -1458,6 +1466,7 @@ export async function captureLocalTree(
   coordinator: SyncCoordinator,
   bridge: IdBridge,
   rootChromeId?: string,
+  skipChromeIds?: ReadonlySet<string>,
 ): Promise<number> {
   const tree = (await chrome.getTree()) ?? [];
   const roots: ChromeTreeNode[] = [];
@@ -1501,18 +1510,29 @@ export async function captureLocalTree(
     }
     return false;
   };
-  // 可认领 = 本机未映射 / 映射指向本机已不存在的节点 / 仅由回退文件夹表示。
+  // 可认领 = 本机未映射 / 映射指向本机已不存在的节点 / 仅由回退文件夹表示
+  // （且当前正在回退之外的真实根里认领 —— 登录态切换时从回退侧抢绑）。
   // 本机已映射到真实节点的 uuid 不认领 —— 那是用户在本机真实存在的书签，
   // 静默合并会丢东西。
-  const claimable = (uuid: string): boolean => {
+  // ★ 正在回退子树内部遍历时，已映射到回退里活节点的 uuid 也不得再被
+  //   另一个未映射节点认领（否则同内容的重复节点会来回抢同一 uuid，
+  //   每轮映射翻转，且一个本机节点被静默吞掉）。
+  const claimable = (uuid: string, insideFallback: boolean): boolean => {
     const cid = bridge.toChromeId(uuid);
     if (cid === null) return true;
     if (!nodeById.has(cid)) return true;
-    return underFallback(cid);
+    if (!underFallback(cid)) return false;
+    return !insideFallback;
   };
 
   let captured = 0;
-  const walk = async (node: ChromeTreeNode, parentUuid: string): Promise<void> => {
+  const walk = async (
+    node: ChromeTreeNode,
+    parentUuid: string,
+    insideFallback = false,
+  ): Promise<void> => {
+    // 歧义/低置信的疑似旧回退文件夹：整棵跳过（不映射、不新建、不上传、不删除）。
+    if (skipChromeIds?.has(node.id)) return;
     // Firefox 分隔符不是文件夹也不是书签：跳过避免误生成无标题空文件夹。
     if (node.type === 'separator') return;
     // Firefox 内置默认书签文件夹（见 isFirefoxDefaultBookmarksFolder）：整棵跳过。
@@ -1524,7 +1544,7 @@ export async function captureLocalTree(
     if (bridge.isFallbackChromeId(node.id)) {
       const fbRoot = bridge.fallbackRootOf(node.id);
       if (fbRoot === null) return; // 记录不一致：保持整棵跳过（安全兜底）
-      for (const child of node.children ?? []) await walk(child, fbRoot);
+      for (const child of node.children ?? []) await walk(child, fbRoot, true);
       return;
     }
 
@@ -1544,7 +1564,7 @@ export async function captureLocalTree(
     if (existing) {
       // 固定根（Chrome "0".."3" / Firefox 根）与已映射用户节点直接续走
       // 子树：不产生新 op
-      for (const child of node.children ?? []) await walk(child, existing);
+      for (const child of node.children ?? []) await walk(child, existing, insideFallback);
       return;
     }
 
@@ -1553,7 +1573,7 @@ export async function captureLocalTree(
     let claimed: string | null = null;
     while (candidates && candidates.length > 0) {
       const cand = candidates.shift()!;
-      if (claimable(cand)) {
+      if (claimable(cand, insideFallback)) {
         claimed = cand;
         break;
       }
@@ -1561,7 +1581,7 @@ export async function captureLocalTree(
     if (claimed) {
       // 抢绑：map() 会解掉该 uuid 在回退侧的旧向映射（不产生 op）。
       bridge.map(node.id, claimed);
-      for (const child of node.children ?? []) await walk(child, claimed);
+      for (const child of node.children ?? []) await walk(child, claimed, insideFallback);
       return;
     }
 
@@ -1583,7 +1603,7 @@ export async function captureLocalTree(
     if (pos !== null) meta.position = pos;
     coordinator.createNodeWithId(uuid, parentUuid, meta);
     captured++;
-    for (const child of node.children ?? []) await walk(child, uuid);
+    for (const child of node.children ?? []) await walk(child, uuid, insideFallback);
   };
   for (const root of roots) await walk(root, ROOT_UUID);
   return captured;
